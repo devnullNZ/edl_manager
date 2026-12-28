@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block title %}{{ 'DNSBL provider' if provider else 'Add DNSBL provider' }}{% endblock %}
+{% block content %}
+<h1>{{ provider.name if provider else 'Add DNSBL provider' }}</h1>
+{% if errors %}<div class="banner err"><strong>Not done:</strong><ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>{% endif %}
+{% if provider %}
+{% for w in provider.health.warnings %}<div class="banner warn">{{ w }}. A dead zone would look like "not listed" for them.</div>{% endfor %}
+{% set p = provider.health.pending_withdrawal %}{% if p %}<div class="banner err">
+  <strong>Scan {{ p.run_id }} was not applied:</strong> it would withdraw {{ p.withdrawn }} of {{ p.baseline }} published addresses ({{ p.percent }}%): {{ p.not_listed }} answered "not listed", {{ p.left_feeds }} left the feeds. The previous addresses are still published.
+  <a href="/admin/intel/dnsbl/{{ provider.id }}/withdrawals/{{ p.run_id }}">Show the addresses</a>
+  {% if p.accepted %}<p>Accepted; waiting for the scan that applies it.</p>{% else %}<form method="post" action="/admin/intel/dnsbl/{{ provider.id }}/accept/{{ p.run_id }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Accept withdrawing {{ p.withdrawn }} addresses</button></form>
+  <p class="muted">Accepting covers exactly these addresses from this scan. They are removed using the cached answers, with no new queries. If the set has changed by then, nothing happens and you are asked again. Changing a setting other than name or description cancels it.</p>{% endif %}
+</div>{% endif %}
+{% if withdrawn %}<div class="card"><table><thead><tr><th>Address ({{ withdrawn.results | length }} of {{ withdrawn.total }})</th><th>Why</th></tr></thead><tbody>
+  {% for r in withdrawn.results %}<tr><td><code>{{ r.address }}</code></td><td>{{ 'answered not listed' if r.reason == 'not_listed' else 'left the feeds' }}</td></tr>{% endfor %}
+</tbody></table></div>{% endif %}
+{% endif %}
+<div class="banner warn">An enabled provider is sent every candidate address. Check the provider's usage terms and query limits, and use "Test query" before enabling.</div>
+{% macro text(key, label, hint='') %}<div class="row"><label for="{{ key }}">{{ label }}</label><div><input type="text" id="{{ key }}" name="{{ key }}" value="{{ v[key] | join(' ') if v[key] is not string and v[key] is iterable else v.get(key, '') }}">{% if hint %}<div class="muted">{{ hint }}</div>{% endif %}</div></div>{% endmacro %}
+{% macro flag(key, label) %}<label class="inline"><input type="checkbox" name="{{ key }}" {% if v.get(key) %}checked{% endif %}>{{ label }}</label>{% endmacro %}
+<form method="post" action="/admin/intel/dnsbl{% if provider %}/{{ provider.id }}{% endif %}">
+  <input type="hidden" name="csrf_token" value="{{ csrf }}">
+  <fieldset><legend>Provider</legend>
+    {{ text('name', 'Name') }}
+    {{ text('description', 'Description') }}
+    {{ text('zone', 'DNSBL zone', 'For example bl.example.org. Long key labels are shown as ***.') }}
+    <div class="row"><span class="lab">Options</span><div class="checks">{{ flag('enabled', 'Enabled') }}{{ flag('ipv4', 'IPv4') }}{{ flag('ipv6', 'IPv6') }}</div></div>
+    <div class="row"><span class="lab">Lists</span><div class="checks">{% for l in lists %}<label><input type="checkbox" name="list_ids" value="{{ l.id }}" {% if l.id in v.selected %}checked{% endif %}>{{ l.name }} (IPv{{ l.address_family }})</label>{% endfor %}</div></div>
+  </fieldset>
+  <fieldset><legend>Answers</legend>
+    {{ text('positive_codes', 'Positive codes', 'A records that mean "listed": addresses or CIDRs in 127.0.0.0/8, separated by spaces.') }}
+    {{ text('negative_codes', 'Negative codes', 'Usually empty: NXDOMAIN already means "not listed". Any other answer is unknown.') }}
+    <div class="row"><span class="lab">Options</span><div class="checks">{{ flag('nodata_is_negative', 'An empty answer means not listed') }}{{ flag('query_txt', 'Fetch the TXT explanation') }}{{ flag('test_point_v4', 'IPv4 health check (127.0.0.2)') }}{{ flag('test_point_v6', 'IPv6 health check') }}</div></div>
+    <div class="muted">Without a health check, a dead zone that answers NXDOMAIN looks like "nothing is listed" and withdraws this provider's addresses. The IPv4 and IPv6 checks are separate: tick one for each family you query.</div>
+    {{ text('test_codes', 'Test entry codes', 'What 127.0.0.2 answers, if not one of the positive codes.') }}
+    <div class="row"><label for="health_check">Health check asks</label><div><select id="health_check" name="health_check">
+      <option value="authoritative" {% if v.get('health_check') != 'resolver' %}selected{% endif %}>the zone's own servers and the resolver</option>
+      <option value="resolver" {% if v.get('health_check') == 'resolver' %}selected{% endif %}>the resolver only (private mirror, or no direct DNS)</option>
+    </select><div class="muted">Asking the zone's own servers needs outbound UDP port 53 to them; if it is blocked, scans fail and change nothing. With the resolver only, a cached test entry can hide a lapsed zone.</div></div></div>
+    <div class="row"><label for="max_withdrawal_percent">Maximum withdrawal %</label><div><input type="text" id="max_withdrawal_percent" name="max_withdrawal_percent" value="{{ v.get('max_withdrawal_percent') if v.get('max_withdrawal_percent') is not none else '' }}">
+      <div class="muted">Default 20. A scan that would remove more of this provider's published addresses is held, new listings included, until you accept it. Blank: no protection. It applies to each scan, so repeated smaller removals are not stopped, and with four or fewer listings one removal exceeds 20%.</div></div></div>
+  </fieldset>
+  <fieldset><legend>Limits and caching (seconds)</legend>
+    {{ text('refresh_interval_seconds', 'Scan interval') }}
+    {{ text('query_timeout', 'Query timeout') }}
+    {{ text('max_concurrency', 'Concurrent queries') }}
+    {{ text('queries_per_second', 'Queries per second') }}
+    {{ text('positive_ttl', 'Keep positive results') }}
+    {{ text('negative_ttl', 'Keep negative results') }}
+    <div class="muted">A wrong "not listed" answer stays cached this long, even after the provider recovers.</div>
+    {{ text('error_retry', 'Retry failures after') }}
+    <button class="primary">Save provider</button>
+  </fieldset>
+</form>
+<div class="card muted">
+  <p><strong>Disable</strong> removes this provider's addresses from its lists at once and keeps its data. <strong>Delete</strong> removes them with its cache and history. Neither is limited by the withdrawal setting.</p>
+  <p><strong>Feeds:</strong> only addresses in enabled feed sources are asked about. An address that leaves every feed, or whose feed is disabled or deleted, is removed at the next successful scan, subject to the withdrawal limit. A failed feed refresh keeps its addresses.</p>
+</div>
+{% if provider %}
+<form method="post" action="/admin/intel/dnsbl/{{ provider.id }}/test">
+  <input type="hidden" name="csrf_token" value="{{ csrf }}">
+  <fieldset><legend>Test query</legend>
+    <div class="row"><label for="address">Address</label><div><input type="text" id="address" name="address" value="127.0.0.2"></div></div>
+    <button>Query now</button>
+    {% if test %}<p><code>{{ test.address }}</code>: <span class="tag {{ 'warn' if test.state == 'unknown' }}">{{ test.state }}</span> {{ test.response_code or '' }} {{ test.txt or '' }} {{ test.error or '' }}</p>{% endif %}
+    <div class="muted">Uses the saved settings. Nothing is cached or published.</div>
+  </fieldset>
+</form>
+<h2>Cache and health</h2>
+<div class="card"><dl class="kv">
+  <dt>Status</dt><dd>{{ provider.health.status }}</dd>
+  <dt>Addresses this provider contributes</dt><dd>{{ provider.indicator_count if provider.indicator_count is not none else '–' }}</dd>
+  <dt>Cached positive / negative / never answered</dt><dd>{{ provider.cache.positive }} / {{ provider.cache.negative }} / {{ provider.cache.unknown }}</dd>
+  <dt>With a failed last query</dt><dd>{{ provider.cache.with_errors }}</dd>
+  <dt>Expired / no longer candidates</dt><dd>{{ provider.cache.expired }} / {{ provider.cache.not_candidates }}</dd>
+</dl></div>
+<h2>Recent failures</h2>
+<div class="card"><table><thead><tr><th>Time</th><th>Status</th><th>Error</th></tr></thead><tbody>
+  {% for f in provider.health.recent_failures %}<tr><td>{{ f.at | localtime }}</td><td>{{ f.status }}</td><td>{{ f.error }}</td></tr>
+  {% else %}<tr><td colspan="3" class="muted">None.</td></tr>{% endfor %}
+</tbody></table></div>
+{% endif %}
+{% endblock %}

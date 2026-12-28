@@ -1,3 +1,43 @@
+# Release verification - EDL Publisher 2.5.0 + YAML importer 2.1.1
+
+Run on the 2.5.0 working tree on top of `7d0690c` (release 2.4.0), before it was committed. No application or test
+file changed between these runs and the commit preparation.
+
+## Results
+| Check | Result |
+|---|---|
+| Service suite, PostgreSQL 16, with `EDL_LEGACY_ARCHIVE` (2.2.0 upgrade) | 1060 passed, 4 skipped (scale), 0 failed |
+| Importer suite in one run, with `EDL_SERVER_ARCHIVE` and `EDL_LEGACY_ARCHIVE` | 122 passed, 0 skipped |
+| Packaged-pair tests alone | 13 passed |
+| DNSBL scale tests (`tests/test_dnsbl_postgres.py`, `EDL_INTEL_SCALE=1`) | 2 passed |
+| Phase 1 scale tests (`tests/test_intel_postgres.py`, `EDL_INTEL_SCALE=1`) | 2 passed |
+| `docker compose up --build` from the packaged archive | healthy, version 2.5.0, no tracebacks |
+| Importer peak memory, 100,000 entries (limit 400 MB) | 76 MB |
+
+The one `ERROR` line in the Docker log was "Panorama is not usable yet" (none was configured).
+
+An earlier end-to-end run of the packaged image (real PostgreSQL and HTTP feed, a stand-in DNS server) upgraded from
+2.4.0 with the feed list byte-identical, restarted between a rejected scan and its acceptance, and rolled back to
+2.4.0 with and without a DNSBL provider. Only tests and documentation changed afterwards.
+
+## Scale (DNSBL answers mocked, so no network latency)
+| 100,000 addresses | |
+|---|---|
+| DNSBL first scan, 2 providers | 155 s |
+| DNSBL cached rescan, 2 providers | 8 s |
+| DNSBL accepted withdrawal applied (no DNS queries) | 4 s |
+| DNSBL peak process memory | 255 MB |
+| Feed refreshes (initial, identical, replacement) | 24-27 s |
+| 50 sources x 40,000, first load and publication | 407 s (355 s on the run before; difference not investigated) |
+
+## Not verified
+- No real DNSBL, name server or firewall. Panorama was a mock or unconfigured.
+- Admin pages were exercised by requests, not viewed in a browser.
+- The URL-sync racing tests (`test_v231_removal_safety.py`, `test_v230_reclassify.py`) passed in the final run but
+  have failed intermittently before; that code is unchanged in 2.5.0.
+
+---
+
 # Release verification - EDL Publisher 2.3.1 + YAML importer 2.1.1
 
 ## Final artifacts

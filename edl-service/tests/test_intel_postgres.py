@@ -76,7 +76,7 @@ def test_upgrade_of_an_existing_database_is_additive(database):
     applied = migrations.run_migrations(database)
     schema = [line for line in applied if line.startswith(("created ", "added "))]   # others: URL data upgrades
     assert schema and all(line.startswith("created table intel_") for line in schema)
-    assert len(schema) == 8 and shape() == before
+    assert len(schema) == 10 and shape() == before    # 8 from 2.4.0, 2 DNSBL
     with database.connect() as c:
         assert c.execute(text("SELECT body FROM edl_snapshots")).scalar() == "keep.example.com/\n"
     assert migrations.run_migrations(database) == []

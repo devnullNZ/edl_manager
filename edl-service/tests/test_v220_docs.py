@@ -7,7 +7,7 @@ README = Path(__file__).resolve().parent.parent.joinpath("README.md").read_text(
 
 
 def test_readme_documents_the_release_and_the_apex_limitation():
-    assert README.startswith("# EDL Publisher — release 2.4.0")
+    assert README.startswith("# EDL Publisher — release 2.5.0")
     for needle in ("## Source sync", "POST /v1/lists/{name}/sync", "## Wildcard suppression", "## URL normalisation",
                    "## Stored entries versus the effective published EDL", "## Release notes 2.2.0",
                    "## Upgrading from v2.1.1", "Classify Apex Domain", "dry_run", "delete_missing", "confirm_empty",

@@ -44,8 +44,16 @@ def overview_page(request: Request, db: Db):
                   engine=intel_engine.status)
 
 
+def _feed(db: Session, source_id: int) -> IntelSource:
+    row = _get(db, IntelSource, source_id)
+    if row.source_type == "dnsbl":
+        raise HTTPException(404, "this is a DNSBL provider")
+    return row
+
+
 def _sources_page(request, db, status_code=200, **ctx):
-    rows = [sources.serialise_source(db, s) for s in db.scalars(select(IntelSource).order_by(IntelSource.name))]
+    q = select(IntelSource).where(IntelSource.source_type != "dnsbl").order_by(IntelSource.name)
+    rows = [sources.serialise_source(db, s) for s in db.scalars(q)]
     return render(request, "intel/sources.html", status_code=status_code, active="intel-sources", sources=rows, **ctx)
 
 
@@ -128,7 +136,7 @@ def source_new(request: Request, db: Db):
 
 @router.get("/sources/{source_id}", dependencies=View)
 def source_edit(source_id: int, request: Request, db: Db):
-    src = _get(db, IntelSource, source_id)
+    src = _feed(db, source_id)
     return _form_page(request, db, src, _values(sources.serialise_source(db, src)))
 
 
@@ -162,12 +170,12 @@ async def source_create(request: Request, db: Db):
 
 @router.post("/sources/{source_id}", dependencies=Authed)
 async def source_save(source_id: int, request: Request, db: Db):
-    return await _save(request, db, _get(db, IntelSource, source_id))
+    return await _save(request, db, _feed(db, source_id))
 
 
 @router.post("/sources/{source_id}/toggle", dependencies=Authed)
 def source_toggle(source_id: int, request: Request, db: Db):
-    src = _get(db, IntelSource, source_id)
+    src = _feed(db, source_id)
     try:
         sources.update_source(db, src, {"enabled": not src.enabled})
     except sources.ServiceError as exc:
@@ -182,7 +190,7 @@ def source_toggle(source_id: int, request: Request, db: Db):
 
 @router.post("/sources/{source_id}/fetch", dependencies=Authed)
 def source_fetch(source_id: int, request: Request, db: Db):
-    src = _get(db, IntelSource, source_id)
+    src = _feed(db, source_id)
     sources.request_fetch(db, src)
     _audit(db, request, "intel.source.fetch", src.name)
     intel_engine.wake()
@@ -192,7 +200,7 @@ def source_fetch(source_id: int, request: Request, db: Db):
 
 @router.post("/sources/{source_id}/delete", dependencies=Authed)
 def source_delete(source_id: int, request: Request, db: Db):
-    src = _get(db, IntelSource, source_id)
+    src = _feed(db, source_id)
     name = src.name
     try:
         sources.delete_source(db, src)

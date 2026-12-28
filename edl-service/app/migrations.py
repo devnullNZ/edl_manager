@@ -36,6 +36,19 @@ ADDITIVE_COLUMNS = [
     ("intel_sources", "min_prefix_v4", Integer()),                      # v2.4.0 (working-tree tables)
     ("intel_sources", "min_prefix_v6", Integer()),
     ("intel_source_runs", "indicators_too_broad", Integer()),
+    ("intel_source_runs", "dnsbl_candidates", Integer()),               # v2.5.0 (DNSBL)
+    ("intel_source_runs", "dnsbl_queried", Integer()),
+    ("intel_source_runs", "dnsbl_positive", Integer()),
+    ("intel_source_runs", "dnsbl_negative", Integer()),
+    ("intel_source_runs", "dnsbl_unknown", Integer()),
+    ("intel_source_runs", "dnsbl_baseline", Integer()),
+    ("intel_source_runs", "dnsbl_withdrawn", Integer()),
+    ("intel_source_runs", "dnsbl_withdrawn_absent", Integer()),
+    ("intel_source_runs", "dnsbl_baseline_generation", Integer()),
+    ("intel_source_runs", "dnsbl_config_revision", Integer()),
+    ("intel_source_runs", "dnsbl_withdrawn_hash", String(64)),
+    ("intel_source_runs", "dnsbl_withdrawn_values", Text()),
+    ("intel_source_runs", "dnsbl_accepted_run", Integer()),
 ]
 
 # (table, column, value) for rows that existed before the column; each statement only touches NULLs

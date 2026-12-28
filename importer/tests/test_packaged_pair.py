@@ -173,8 +173,20 @@ def srv(tmp_path_factory):
     s.stop()
 
 
-FAULT = r"""
-import os, resource, sys
+# The process's OWN peak resident size, as PEAK_KB() in a child. Not ru_maxrss: Linux carries that across exec, so a
+# child of a large pytest process reports the parent's peak. VmHWM belongs to the new program image.
+PEAK = r"""
+def PEAK_KB():
+    try:
+        with open("/proc/self/status") as f:
+            return next(int(line.split()[1]) for line in f if line.startswith("VmHWM:"))
+    except (OSError, StopIteration):          # not Linux
+        import resource
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+"""
+
+FAULT = PEAK.replace("{", "{{").replace("}", "}}") + r"""
+import os, sys
 sys.path.insert(0, {importer_dir!r})
 import import_edl as imp
 limit = int(os.environ.get("KILL_AFTER_CHUNKS", "0"))
@@ -190,7 +202,7 @@ if limit:
 try:
     code = imp.main(sys.argv[1:])
 finally:
-    print("MAXRSS_KB=%d" % resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, file=sys.stderr)
+    print("MAXRSS_KB=%d" % PEAK_KB(), file=sys.stderr)
 raise SystemExit(code)
 """
 
@@ -226,9 +238,20 @@ def drained(srv, lst, total):
     return lambda: len(srv.feed(lst)) == total and srv.statuses(lst) == {"active": total}
 
 
+def test_the_memory_measurement_sees_the_child_and_not_its_parent():
+    """Guards the limit in test_08: a small child under a large parent reads small, a large child reads large."""
+    def measured(mb):
+        code = PEAK + f"blob = bytearray({mb} << 20); blob[::4096] = bytes(len(blob[::4096])); print(PEAK_KB())"
+        return int(subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout) / 1024
+
+    ballast = bytearray(600 << 20)
+    ballast[::4096] = b"x" * len(ballast[::4096])
+    assert measured(0) < 100 and measured(450) > 450
+
+
 # ====================================================================================================== 0. the pair
 def test_packaged_server_is_the_expected_release_and_has_every_endpoint_the_importer_uses(srv):
-    assert srv.health["version"] == "2.4.0", srv.health
+    assert srv.health["version"] == "2.5.0", srv.health
     spec = json.load(urllib.request.urlopen(srv.url + "/openapi.json", timeout=30))
     for path in ("/v1/lists/{name}/sync", "/v1/lists/{name}/sync/sessions",
                  "/v1/lists/{name}/sync/sessions/{session_id}",

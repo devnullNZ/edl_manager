@@ -1,6 +1,10 @@
-# EDL Publisher — release 2.4.0
+# EDL Publisher — release 2.5.0
 
-**Version 2.4.0** (extends 2.3.1; nothing was removed): IP threat intelligence aggregation. Downloadable TXT, CSV and
+**Version 2.5.0** (extends 2.4.0; nothing was removed): DNSBL / RBL providers for IP threat intelligence, with
+health checks and withdrawal protection. New providers are disabled until you enable them. See *DNSBL / RBL
+providers* and *Release notes 2.5.0*.
+
+**Version 2.4.0** (extends 2.3.1): IP threat intelligence aggregation. Downloadable TXT, CSV and
 JSON feeds are collected, de-duplicated and published as IP External Dynamic Lists under `/edl/ip/<list>`. See
 *IP threat intelligence* and *Release notes 2.4.0*.
 
@@ -862,7 +866,7 @@ There is nothing to run by hand: schema changes are applied by the startup step 
 
 ### Not included
 
-DNSBL/RBL, STIX/TAXII, commercial APIs, scoring or quorum, manual allow/deny, CIDR collapsing, expiry policies,
+STIX/TAXII, commercial APIs, scoring or quorum, manual allow/deny, CIDR collapsing, expiry policies,
 rollback to an earlier generation, alerting. Feeds are reached directly (no proxy support). Addresses no source
 reports any more remain in `intel_indicators` as history and are not purged.
 
@@ -871,6 +875,211 @@ reports any more remain in `intel_indicators` as history and are not purged.
     pytest tests                                                     # SQLite, mocked feeds
     EDL_PG_URL=postgresql://user:pw@host:5432/postgres pytest tests  # also PostgreSQL
     EDL_PG_URL=... EDL_INTEL_SCALE=1 pytest tests/test_intel_postgres.py -s   # benchmarks, several minutes
+
+## DNSBL / RBL providers
+
+DNSBLs answer questions about one address at a time; they cannot be downloaded. A provider is therefore a source
+that is asked about **the single public addresses your enabled feed sources already report**. The ones it confirms
+become its indicators and join its lists through the same union as feed addresses. CIDRs are never expanded or
+queried, and one DNSBL's results are never candidates for itself or another DNSBL.
+
+A provider's lists normally do **not** contain the candidate feed itself. A list with only providers holds "feed
+addresses that a DNSBL confirms"; in a list that also has the feed, a provider adds provenance but no new address.
+A feed source needs no list to supply candidates.
+
+### Setting one up
+
+1. Check the provider's terms. Many DNSBLs limit volume and **refuse public resolvers**; set
+   `INTEL_DNSBL_RESOLVERS` to your own recursive resolver if needed.
+2. **Threat Intelligence → DNSBL providers → Add** (or `POST /v1/intel/dnsbl`). New providers are **disabled**:
+   an enabled one is sent every candidate address.
+3. Use **Test query** with `127.0.0.2` (should be positive) and `127.0.0.1` (negative), then enable it.
+
+| Setting | Default | |
+|---|---|---|
+| `zone` | | stored encrypted; long key labels are shown as `***` and never logged |
+| `ipv4`, `ipv6` | true, false | |
+| `refresh_interval_seconds` | 3600 | how often a scan starts (plus jitter) |
+| `query_timeout`, `max_concurrency`, `queries_per_second` | 5, 5, 10 | the rate limit is per provider |
+| `positive_codes` | | required: A records meaning "listed" (addresses or CIDRs in `127.0.0.0/8`) |
+| `negative_codes` | none | codes that mean "not listed", if the provider uses them |
+| `nodata_is_negative` | false | treat an empty answer as "not listed" |
+| `query_txt` | false | fetch and store the TXT explanation (it never changes the result) |
+| `positive_ttl`, `negative_ttl`, `error_retry` | 6 h, 24 h, 15 min | how long results are reused |
+| `test_point_v4`, `test_point_v6` | true, false | health check, below |
+| `test_codes` | the positive codes | what the `127.0.0.2` test entry answers |
+| `health_check` | `authoritative` | or `resolver`, below |
+| `max_withdrawal_percent` | 20 | withdrawal protection, below; `null` (blank on the page) is no limit |
+| `list_ids` | | destination lists |
+
+### Results: positive, negative, unknown
+
+| Answer | Result |
+|---|---|
+| A record matching `positive_codes` | **positive**: listed |
+| NXDOMAIN, or a configured negative code | **negative**: this provider's contribution is withdrawn |
+| timeout, SERVFAIL, REFUSED, malformed, `127.255.255.x`, any other code, outside `127.0.0.0/8`, empty answer | **unknown** |
+
+**Unknown is never clean.** An address that was positive stays published, and the failure is retried after
+`error_retry`. Only an explicit negative withdraws.
+
+**Health check.** A dead or mistyped zone answers NXDOMAIN to everything, which looks like "nothing is listed". So
+before a scan, and after every batch:
+
+1. The [RFC 5782](https://www.rfc-editor.org/rfc/rfc5782#section-5) test entries: `127.0.0.2` must answer with a
+   positive code (or one of `test_codes`), and `127.0.0.1` must be NXDOMAIN or a negative code.
+2. With `health_check: authoritative`, the same entries are also asked of the **zone's own name servers**, without
+   recursion, so no cache can answer. This needs outbound DNS (port 53) to those servers. Use `resolver` for a private
+   mirror or where only your resolver may be reached. In that mode a resolver that still caches the test entry can
+   hide a zone which has started answering NXDOMAIN (a lapsed domain).
+3. A random name, never asked before, must be "not listed" through the resolver.
+
+If any fails, the run **fails**, that batch's answers are thrown away and what is published does not change.
+`test_point_v4` and `test_point_v6` are independent; a queried family without one is reported as a warning. Turn a
+test point off only if the provider lacks it. For an IPv6-only provider, set `test_point_v4` off and `test_point_v6`
+on.
+
+Every DNS lookup, TXT and health checks and **Test query** included, takes a slot of `queries_per_second`. A lookup
+that the DNS library retries against a second server still counts once.
+
+### Withdrawal protection
+
+A provider can be wrong while passing its health check. Before a finished scan is applied, the addresses it would
+remove from the provider's **currently published** set are counted, whether they now answer "not listed" or have left
+the feeds. If they are more than `max_withdrawal_percent` of that set, the run is **rejected**. The default for a new
+provider is **20%**; it is a setting of each provider (there is no global one), and `null`, or a blank field on the
+page, turns the protection off for that provider.
+
+While a scan is rejected:
+
+- the previous addresses stay published, and **new listings found by that scan are held back too**;
+- every later scan is compared with the same published set, so cached "not listed" answers are caught again;
+- each rejected run keeps its counts and a SHA-256 of its withdrawal set; the latest also keeps the addresses;
+- the cache is left as it is.
+
+**Reviewing and accepting.** The provider's page shows the pending run, with a link to the addresses and why each
+would go, and an **Accept** button. By API: `GET /{id}/runs/{run_id}/withdrawals`, then
+`POST /{id}/runs/{run_id}/accept`.
+
+**Exactly what an acceptance covers:**
+
+- the latest rejected scan only, and exactly its set of addresses;
+- it queues a run that sends **no DNS queries**: it applies the cached answers, and only if that withdraws precisely
+  the reviewed set. If the set is now different (for example a feed changed), the acceptance is discarded, nothing
+  changes, and a normal scan follows for you to review. Negative answers that arrive later are never included;
+- it is void if any provider setting other than name or description changes, including disabling it, or if the
+  provider's published generation changes;
+- it can be given once. A failed or interrupted apply run keeps it and tries again;
+- it applies the answers as reviewed, even if they have since expired or the provider is now unreachable. The next
+  normal scan asks again.
+
+Acceptances are audited **even when audit logging is switched off**: administrator, time, provider, run, counts, hash
+and every address (over as many `intel.dnsbl.accept_withdrawal_set` entries as needed), subject to the audit
+retention period.
+
+**Who is recorded.** Each entry holds the time, actor, client IP address, provider name, action and detail, under the
+`admin` audit kind. Neither actor value proves which person acted:
+
+| Route | Actor | What it identifies |
+|---|---|---|
+| API | `api-key` | the single shared `API_KEY` credential, **not an individual** |
+| Admin page | `admin:<ADMIN_USERNAME>` | the single configured admin account, shared by whoever has its password |
+
+No name or identity sent with a request (header, body or query) is recorded, because none can be verified. The IP
+address is the connecting address as the application sees it: behind a reverse proxy that is the proxy, unless it is
+listed in uvicorn's `FORWARDED_ALLOW_IPS`. To attribute an acceptance to a person, keep the reverse proxy's access
+log and match the time and request path, or restrict who holds the credentials.
+
+**Cached answers.** A wrong "not listed" stays cached for `negative_ttl` (24 h), so a held provider may stay held for
+that long after it recovers. Changing that setting asks everything again.
+
+**Limits of the protection.**
+
+- It applies to each scan, not over time: a provider that drops a little less than the limit on every scan **is not
+  stopped**.
+- Small providers are sensitive: with 4 listings one removal is 25% and is held; with 1, any removal is. Set a higher
+  limit, or none, if that is normal for the provider.
+- A provider's first scan has nothing to compare with.
+- Disabling or deleting a provider removes its addresses at once; that is your action and is not limited.
+
+### Disabling, deleting and feed changes
+
+| Action | Effect on the provider's addresses |
+|---|---|
+| Disable the provider | removed from its lists at once; data kept; enabling restores them |
+| Delete the provider | removed at once, with its configuration, cache and run history |
+| An address leaves every feed, or a feed is disabled or deleted | removed at the provider's next successful scan, subject to the limit |
+| A feed refresh fails or is rejected | none: the feed keeps its previous addresses |
+
+The feed's own contribution follows the feed's rules immediately; only the DNSBL's contribution waits for a scan.
+
+### Scans and publication
+
+A scan asks only about addresses with no current cached result: new, expired, returned, or all of them after a
+change to the zone, codes, TTLs, TXT option or families. Answers are saved batch by batch, but the provider's
+contribution changes **only when the whole scan has finished**. An interrupted scan (restart, stop, lease lost,
+provider unhealthy) publishes nothing new and the next one continues from the cache.
+
+A scan takes at least *candidates ÷ queries per second*: 100,000 addresses at 10/s is nearly three hours. New
+positives appear when it ends.
+
+**When an address leaves every feed**, the provider's contribution for it ends at its next successful scan, because
+it can no longer be re-checked; this counts towards the withdrawal limit, and also happens when you disable or delete
+the feed source. A failed feed refresh keeps the feed's addresses and so has no such effect. While a provider is
+failing or a scan is held, nothing of its contribution is removed. The cached answer of an address that is no longer a
+candidate is deleted only after a successful scan, once it has been away for `INTEL_DNSBL_CACHE_RETENTION_DAYS`; if it
+returns before that, its last positive applies at the next successful scan while it is asked again.
+
+**Disabling** a provider stops its contribution and keeps its data; enabling restores it. A disabled provider is
+never scanned (a running scan stops after its current batch); only **Test query** still contacts it. Lists that empty out are
+subject to the firewall behaviour described under *Empty lists*.
+
+### API
+
+All under `/v1/intel/dnsbl` with `X-API-Key`: `GET`, `POST`; `GET`, `PATCH`, `DELETE /{id}`;
+`POST /{id}/enable | disable | refresh | test` (`{"address": "..."}`);
+`GET /{id}/runs | cache | health`; `GET /{id}/runs/{run_id}/withdrawals`; `POST /{id}/runs/{run_id}/accept`. The `/v1/intel/sources` endpoints remain for feed sources only.
+
+### Settings (environment only)
+
+| Variable | Default | |
+|---|---|---|
+| `INTEL_DNSBL_CONCURRENCY` | 2 | providers scanned at once, separate from feed refreshes |
+| `INTEL_DNSBL_BATCH_SIZE` | 500 | queries between health checks and saves |
+| `INTEL_DNSBL_MAX_CANDIDATES` | 200000 | above this a scan is rejected and nothing changes |
+| `INTEL_DNSBL_MAX_SCAN_SECONDS` | 86400 | a longer scan stops and continues next time |
+| `INTEL_DNSBL_CACHE_RETENTION_DAYS` | 7 | for addresses that are no longer candidates |
+| `INTEL_DNSBL_RESOLVERS` | system | comma separated resolver IPs |
+
+`INTEL_ENABLED=false` stops feeds and scans alike.
+
+### Network requirements
+
+The server needs DNS to its resolver and, for the default `health_check: authoritative`, outbound **UDP port 53 to the
+name servers of each DNSBL zone** (IPv4 or IPv6 as published). Without it every scan of that provider fails and nothing
+changes; open the port or use `health_check: resolver`, accepting the limitation described under *Health check*.
+
+### Upgrading from 2.4.0
+
+1. Back up the database: `docker compose exec db pg_dump -U edl edl > edl-backup.sql`
+2. Replace the application files, then `docker compose up -d --build` (one new dependency, `dnspython`).
+3. The log shows `schema: created table intel_dnsbl_providers` and `intel_dnsbl_results`, and thirteen nullable
+   columns added to `intel_source_runs`. No existing data is changed. There are no new required variables.
+
+**Rolling back to 2.4.0.** Delete every DNSBL provider first (its addresses leave the lists), then restore 2.4.0; the
+new tables and columns are unused. 2.4.0 does not know what a provider is: any left behind appear as feed sources that
+fail to refresh, while the addresses they last published **stay in the lists**.
+
+## Release notes 2.5.0
+
+- **New:** DNSBL / RBL providers: admin pages, `/v1/intel/dnsbl`, per-provider rate limits and caching, health checks
+  (test entries, the zone's own servers, a random name) and withdrawal protection with audited acceptance.
+- **Changed:** `/v1/intel/indicators` adds DNSBL details to provenance; run records gain DNSBL fields. The
+  `/v1/intel/sources` endpoints still handle feed sources only.
+- **Schema:** two new tables; thirteen nullable columns on `intel_source_runs`.
+- **Dependency:** `dnspython`.
+- **Settings:** optional `INTEL_DNSBL_*` environment variables.
+- **Unchanged:** feed sources, URL lists and their APIs, Panorama classification and importer 2.1.1.
 
 ## Release notes 2.4.0
 

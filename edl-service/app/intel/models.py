@@ -90,6 +90,21 @@ class IntelSourceRun(Base):
     generation_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # DNSBL scans only (NULL for HTTP runs)
+    dnsbl_candidates: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dnsbl_queried: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dnsbl_positive: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dnsbl_negative: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dnsbl_unknown: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # withdrawals against the generation published when the scan finished (withdrawal protection)
+    dnsbl_baseline: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dnsbl_withdrawn: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dnsbl_withdrawn_absent: Mapped[int | None] = mapped_column(Integer, nullable=True)     # left the feeds
+    dnsbl_baseline_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dnsbl_config_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dnsbl_withdrawn_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)   # immutable, rejected runs
+    dnsbl_withdrawn_values: Mapped[str | None] = mapped_column(Text, nullable=True)        # JSON, rejected runs
+    dnsbl_accepted_run: Mapped[int | None] = mapped_column(Integer, nullable=True)         # the acceptance used
 
 
 class IntelIndicator(Base):
@@ -183,3 +198,54 @@ class IntelSnapshot(Base):
     generated_at: Mapped[datetime] = _ts(default=utcnow)
     retained: Mapped[bool] = mapped_column(Boolean, default=False)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class IntelDnsblProvider(Base):
+    """DNSBL settings of a source with source_type "dnsbl". The zone is kept, encrypted, in
+    IntelSource.feed_url (some zones embed an account key)."""
+
+    __tablename__ = "intel_dnsbl_providers"
+
+    source_id: Mapped[int] = mapped_column(Integer, ForeignKey("intel_sources.id", ondelete="CASCADE"),
+                                           primary_key=True)
+    ipv4: Mapped[bool] = mapped_column(Boolean, default=True)
+    ipv6: Mapped[bool] = mapped_column(Boolean, default=False)
+    query_timeout: Mapped[float] = mapped_column(Float, default=5.0)
+    max_concurrency: Mapped[int] = mapped_column(Integer, default=5)
+    queries_per_second: Mapped[float] = mapped_column(Float, default=10.0)
+    positive_codes: Mapped[str] = mapped_column(Text, default="[]")       # JSON list of A addresses / CIDRs
+    negative_codes: Mapped[str] = mapped_column(Text, default="[]")       # JSON list, usually empty
+    nodata_is_negative: Mapped[bool] = mapped_column(Boolean, default=False)
+    query_txt: Mapped[bool] = mapped_column(Boolean, default=False)
+    positive_ttl: Mapped[int] = mapped_column(Integer, default=21600)
+    negative_ttl: Mapped[int] = mapped_column(Integer, default=86400)
+    error_retry: Mapped[int] = mapped_column(Integer, default=900)
+    test_point_v4: Mapped[bool] = mapped_column(Boolean, default=True)    # RFC 5782 health check
+    test_point_v6: Mapped[bool] = mapped_column(Boolean, default=False)
+    test_codes: Mapped[str] = mapped_column(Text, default="[]")          # expected for the listed test entry
+    health_check: Mapped[str] = mapped_column(String(16), default="authoritative")   # or "resolver"
+    max_withdrawal_percent: Mapped[float | None] = mapped_column(Float, nullable=True)   # NULL: no limit
+    approved_run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    revision: Mapped[int] = mapped_column(Integer, default=1)     # any setting but name/description: voids approval
+
+
+class IntelDnsblResult(Base):
+    """Result cache, one row per (provider, address). ``state`` is the last CONFIRMED answer ("unknown" if
+    there has never been one); a failed query sets ``last_error`` and leaves ``state`` alone."""
+
+    __tablename__ = "intel_dnsbl_results"
+    __table_args__ = (UniqueConstraint("source_id", "indicator_id", name="uq_intel_dnsbl_result"),
+                      Index("ix_intel_dnsbl_result_state", "source_id", "state"))
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_id: Mapped[int] = mapped_column(Integer, ForeignKey("intel_sources.id", ondelete="CASCADE"))
+    indicator_id: Mapped[int] = mapped_column(Integer, ForeignKey("intel_indicators.id"))
+    state: Mapped[str] = mapped_column(String(8), default="unknown")      # positive | negative | unknown
+    response_code: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    txt: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    queried_at: Mapped[datetime] = _ts(default=utcnow)                    # last attempt
+    confirmed_at: Mapped[datetime | None] = _ts(nullable=True)            # last positive/negative answer
+    expires_at: Mapped[datetime] = _ts(default=utcnow)
+    last_error: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    config_version: Mapped[int] = mapped_column(Integer, default=1)
+    absent_since: Mapped[datetime | None] = _ts(nullable=True)            # no longer a candidate

@@ -15,7 +15,7 @@ from ..config import get_settings
 from ..db import get_db
 from . import publication, sources
 from .aggregation import member_ids
-from .models import (IntelIndicator, IntelList, IntelListSource, IntelSource, IntelSourceGeneration,
+from .models import (IntelDnsblResult, IntelIndicator, IntelList, IntelListSource, IntelSource, IntelSourceGeneration,
                      IntelSourceIndicator, IntelSourceRun, aware)
 from .scheduler import intel_engine
 from .schemas import ListIn, ListPatch, SourceIn
@@ -33,9 +33,9 @@ def _schema(model) -> dict:
     return {"requestBody": {"content": {"application/json": {"schema": model.model_json_schema()}}}}
 
 
-def _call(fn, *args):
+def _call(fn, *args, **kwargs):
     try:
-        return fn(*args)
+        return fn(*args, **kwargs)
     except sources.ServiceError as exc:
         raise HTTPException(exc.status, detail={"errors": exc.errors}) from None
 
@@ -52,10 +52,18 @@ def _get(db: Session, model, item_id: int, what: str):
     return row
 
 
+def _feed(db: Session, source_id: int) -> IntelSource:
+    """An HTTP feed source; DNSBL providers are managed under /v1/intel/dnsbl."""
+    row = _get(db, IntelSource, source_id, "source")
+    if row.source_type == "dnsbl":
+        raise HTTPException(404, detail={"errors": ["this is a DNSBL provider: use /v1/intel/dnsbl"]})
+    return row
+
+
 # ---------------------------------------------------------------- sources
 @router.get("/sources")
 def list_sources(db: Db):
-    rows = db.scalars(select(IntelSource).order_by(IntelSource.name))
+    rows = db.scalars(select(IntelSource).where(IntelSource.source_type != "dnsbl").order_by(IntelSource.name))
     return {"sources": [sources.serialise_source(db, s) for s in rows]}
 
 
@@ -69,12 +77,12 @@ def create_source(body: Annotated[dict[str, Any], Body()], request: Request, db:
 
 @router.get("/sources/{source_id}")
 def get_source(source_id: int, db: Db):
-    return sources.serialise_source(db, _get(db, IntelSource, source_id, "source"))
+    return sources.serialise_source(db, _feed(db, source_id))
 
 
 @router.patch("/sources/{source_id}", openapi_extra=_schema(SourceIn))
 def patch_source(source_id: int, body: Annotated[dict[str, Any], Body()], request: Request, db: Db):
-    src = _get(db, IntelSource, source_id, "source")
+    src = _feed(db, source_id)
     changed = _call(sources.update_source, db, src, body)
     if changed:
         _audit(db, request, "intel.source.update", src.name, sources.describe_changes(src, changed))
@@ -84,7 +92,7 @@ def patch_source(source_id: int, body: Annotated[dict[str, Any], Body()], reques
 
 @router.delete("/sources/{source_id}")
 def remove_source(source_id: int, request: Request, db: Db):
-    src = _get(db, IntelSource, source_id, "source")
+    src = _feed(db, source_id)
     name = src.name
     _call(sources.delete_source, db, src)
     _audit(db, request, "intel.source.delete", name)
@@ -95,7 +103,7 @@ def remove_source(source_id: int, request: Request, db: Db):
 @router.post("/sources/{source_id}/fetch", status_code=202)
 def fetch_now(source_id: int, request: Request, db: Db):
     """Queue an immediate refresh; follow it under .../runs."""
-    src = _get(db, IntelSource, source_id, "source")
+    src = _feed(db, source_id)
     sources.request_fetch(db, src)
     _audit(db, request, "intel.source.fetch", src.name)
     intel_engine.wake()
@@ -105,7 +113,9 @@ def fetch_now(source_id: int, request: Request, db: Db):
 
 RUN_FIELDS = ("id", "source_id", "status", "http_status", "response_size", "indicators_received",
               "indicators_valid", "indicators_invalid", "indicators_too_broad", "indicators_duplicate", "indicators_added",
-              "indicators_removed", "generation_id", "error_message", "duration_ms")
+              "indicators_removed", "generation_id", "error_message", "duration_ms", "dnsbl_candidates",
+              "dnsbl_queried", "dnsbl_positive", "dnsbl_negative", "dnsbl_unknown", "dnsbl_baseline",
+              "dnsbl_withdrawn", "dnsbl_withdrawn_absent", "dnsbl_accepted_run")
 
 
 @router.get("/sources/{source_id}/runs")
@@ -170,6 +180,13 @@ def _provenance(db: Session, ids: list[int]) -> dict[int, list[dict]]:
         out.setdefault(m.indicator_id, []).append(
             {"source_id": m.source_id, "source": name, "enabled": enabled, "generation_id": m.generation_id,
              "first_seen_at": aware(m.first_seen_at), "last_seen_at": aware(m.last_seen_at)})
+    answers = {(r.source_id, r.indicator_id): r for r in db.scalars(
+        select(IntelDnsblResult).where(IntelDnsblResult.indicator_id.in_(ids)))}
+    for indicator_id, reports in out.items():
+        for report in reports:
+            if r := answers.get((report["source_id"], indicator_id)):
+                report["dnsbl"] = {"response_code": r.response_code, "txt": r.txt,
+                                   "confirmed_at": aware(r.confirmed_at), "last_error": r.last_error}
     return out
 
 

@@ -8,6 +8,7 @@ Two layers:
   the application starts, missing settings are seeded from the environment (if provided)
   or the defaults below. Afterwards only the admin page / admin API change them.
 """
+import ipaddress
 import logging
 import os
 import re
@@ -72,6 +73,13 @@ class Settings(BaseSettings):
     intel_generation_retention: int = Field(3, ge=1, le=100)     # per source, including the active one
     intel_run_retention_days: int = Field(30, ge=1, le=3650)
     intel_snapshot_retention: int = Field(5, ge=1, le=100)       # per list
+    # DNSBL scans
+    intel_dnsbl_concurrency: int = Field(2, ge=1, le=16)          # providers scanned at once
+    intel_dnsbl_batch_size: int = Field(500, ge=10, le=2000)      # queries between health checks and commits
+    intel_dnsbl_max_candidates: int = Field(200_000, ge=1, le=2_000_000)
+    intel_dnsbl_max_scan_seconds: int = Field(86_400, ge=60, le=7 * 86_400)
+    intel_dnsbl_cache_retention_days: int = Field(7, ge=0, le=365)  # for addresses that stopped being candidates
+    intel_dnsbl_resolvers: str = ""                               # comma separated IPs; empty = system resolver
 
     # ------------------------------------------------------------------ general
     app_name: str = Field("EDL Publisher", min_length=1, max_length=80)
@@ -160,6 +168,14 @@ class Settings(BaseSettings):
     audit_api_submissions: bool = True
 
     # ------------------------------------------------------------------ validators
+    @field_validator("intel_dnsbl_resolvers")
+    @classmethod
+    def _resolvers(cls, v: str) -> str:
+        for item in v.split(","):
+            if item.strip():
+                ipaddress.ip_address(item.strip())      # ValueError stops startup with a clear message
+        return v
+
     @field_validator("app_timezone")
     @classmethod
     def _tz(cls, v: str) -> str:

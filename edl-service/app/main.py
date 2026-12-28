@@ -29,6 +29,8 @@ from .intel.admin import router as intel_admin_router
 from .intel.api import feed_router as intel_feed_router
 from .intel.api import router as intel_api_router
 from .intel import rekey
+from .intel.dnsbl.admin import router as intel_dnsbl_admin_router
+from .intel.dnsbl.api import router as intel_dnsbl_api_router
 from .intel.scheduler import intel_engine
 from .panorama import PanoramaError
 
@@ -99,6 +101,8 @@ app.include_router(admin_api_router)
 app.include_router(intel_admin_router)
 app.include_router(intel_api_router)
 app.include_router(intel_feed_router)
+app.include_router(intel_dnsbl_admin_router)
+app.include_router(intel_dnsbl_api_router)
 
 
 def _check_list(name: str) -> str:

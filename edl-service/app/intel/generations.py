@@ -37,13 +37,13 @@ def _lease() -> timedelta:
 
 
 @contextmanager
-def heartbeat(factory, source_id: int, token: str):
+def heartbeat(factory, source_id: int, token: str, give_up_after: float | None = None):
     """Keep the lease alive while this process is working on the source, so the lease can be short and a
     dead worker is noticed quickly. Renewal stops after the longest a run can reasonably take, so a hung
     (but living) worker cannot hold a source for ever."""
     done = threading.Event()
     b = get_bootstrap()
-    give_up = time.monotonic() + b.intel_fetch_deadline_seconds + 900
+    give_up = time.monotonic() + (give_up_after or b.intel_fetch_deadline_seconds + 900)
 
     def beat() -> None:
         while not done.wait(b.intel_lease_seconds / 4):

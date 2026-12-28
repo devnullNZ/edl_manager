@@ -11,8 +11,8 @@ from .. import settings_store
 from ..config import get_bootstrap
 from ..db import utcnow
 from .generations import affected_lists, mark_dirty
-from .models import (IntelList, IntelListSource, IntelSource, IntelSourceGeneration, IntelSourceIndicator,
-                     IntelSourceRun, IntelSnapshot, aware)
+from .models import (IntelDnsblProvider, IntelDnsblResult, IntelList, IntelListSource, IntelSource,
+                     IntelSourceGeneration, IntelSourceIndicator, IntelSourceRun, IntelSnapshot, aware)
 from .publication import latest_snapshot
 from .schemas import ListIn, ListPatch, SourceIn, messages
 
@@ -188,7 +188,8 @@ def delete_source(db: Session, src: IntelSource) -> None:
         raise ServiceError(409, "the source is being refreshed; try again when the run has finished")
     mark_dirty(db, affected_lists(db, src.id))
     db.execute(update(IntelSource).where(IntelSource.id == src.id).values(active_generation_id=None))
-    for model in (IntelSourceIndicator, IntelSourceGeneration, IntelSourceRun, IntelListSource):
+    for model in (IntelDnsblResult, IntelDnsblProvider, IntelSourceIndicator, IntelSourceGeneration,
+                  IntelSourceRun, IntelListSource):
         db.execute(delete(model).where(model.source_id == src.id))
     db.execute(delete(IntelSource).where(IntelSource.id == src.id))
     db.commit()
