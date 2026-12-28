@@ -1,4 +1,8 @@
-# EDL Publisher — release 2.3.1
+# EDL Publisher — release 2.4.0
+
+**Version 2.4.0** (extends 2.3.1; nothing was removed): IP threat intelligence aggregation. Downloadable TXT, CSV and
+JSON feeds are collected, de-duplicated and published as IP External Dynamic Lists under `/edl/ip/<list>`. See
+*IP threat intelligence* and *Release notes 2.4.0*.
 
 **Version 2.3.1** adds one optional safety field, `max_removals` (see *Release notes 2.3.1*).
 
@@ -168,6 +172,11 @@ and runs one idempotent data upgrade in a single transaction (see *Upgrading fro
 preserved; only missing settings are seeded. Secrets stored by v1 (encrypted with a key derived
 from `SECRET_KEY`) are still readable and are re-encrypted with `ENCRYPTION_KEY` on first start.
 Back up the database before upgrading anyway.
+
+Release 2.4.0 creates eight `intel_*` tables with their indexes and constraints, and changes no
+existing table. Three columns (`intel_sources.min_prefix_v4`, `min_prefix_v6`,
+`intel_source_runs.indicators_too_broad`) are also listed as additive steps, with a backfill, for databases created
+by an earlier build of this feature.
 
 ## Environment variables
 
@@ -552,7 +561,8 @@ parser is tested against representative replies and mocked HTTP only. Test on yo
 
 ## Encryption key (`ENCRYPTION_KEY`)
 
-Secrets saved in the admin interface (Panorama API key, feed password) are encrypted with a key
+Secrets saved in the admin interface (Panorama API key, feed password, and each threat feed source's URL,
+authentication secret and custom headers) are encrypted with a key
 derived from `ENCRYPTION_KEY` (Fernet, SHA-256 of the value).
 
 - **It must be identical on every start.** Keep it in a Docker secret or your password manager and
@@ -572,7 +582,8 @@ Check status at any time: `docker compose exec app python -m app.keytool status`
 If the key is truly lost the secrets cannot be recovered (by design). Procedure:
 
 1. Set a **new** `ENCRYPTION_KEY` and restart. The app starts; unreadable secrets are flagged.
-2. Re-enter the Panorama API key (Panorama page) and any feed password (EDL page). Entering a value is
+2. Re-enter the Panorama API key (Panorama page), any feed password (EDL page) and the secrets of threat feed
+   sources (Feed sources pages). Entering a value is
    the only action that replaces an unreadable secret; the audit log records the settings change
    (never the value).
 3. Verify with `python -m app.keytool status` and `/healthz`. Take a fresh backup of the new key.
@@ -588,10 +599,12 @@ Rotation keeps existing credentials usable throughout:
    `_FILE` variants). Restart.
 2. On startup every secret readable with the previous key is re-encrypted with the new one.
    Until then secrets stay readable (the previous key is tried automatically).
-3. Verify: `docker compose exec app python -m app.keytool status` shows `current-key` for every secret
-   (if any show `older-key`, run `python -m app.keytool reencrypt`). The admin pages show a notice
-   while `ENCRYPTION_KEY_PREVIOUS` is set.
-4. Remove `ENCRYPTION_KEY_PREVIOUS`, restart, and back up the new key.
+3. Verify: `docker compose exec app python -m app.keytool status` shows `current-key` for every secret,
+   including every `intel source '…'` line, and exits 0. If any show `older-key`, run
+   `python -m app.keytool reencrypt`. It is safe to repeat, prints how many feed source secrets were
+   re-encrypted and how many failed, and leaves a source untouched if any of its values cannot be decrypted.
+   The admin pages show a notice while `ENCRYPTION_KEY_PREVIOUS` is set.
+4. Only when `status` exits 0: remove `ENCRYPTION_KEY_PREVIOUS`, restart, and back up the new key.
 
 Do **not** just replace `ENCRYPTION_KEY`: that makes existing secrets unreadable until the old key is
 supplied as `ENCRYPTION_KEY_PREVIOUS`. (Secrets stored by v1, encrypted from `SECRET_KEY`, are also
@@ -609,13 +622,16 @@ When no eligible entries remain (*EDL > Empty list behaviour*):
 
 | Setting | Feed |
 |---|---|
-| `publish-empty` (default) | HTTP 200 with an empty body. Firewalls empty their list. |
+| `publish-empty` (default) | HTTP 200 with an empty body. **PAN-OS 11.1 does not apply an empty list: firewalls keep the entries they last downloaded** (see *Empty lists* below). |
 | `keep-previous` | The previous non-empty list keeps being served. **This is flagged**: the snapshot is marked "retained" with a note, a warning appears on the Overview and EDL pages, and `GET /v1/admin/edl` reports `retained: true`. It clears automatically when valid entries return. |
 | `return-error` | HTTP 503 ("no valid entries"); PAN-OS keeps the list it already has. |
 
 Publishing disabled also returns 503. The EDL page and `GET /v1/admin/edl` show, per list, the number
 published vs currently eligible, which entries differ, whether the previous list is retained, and
 whether the last rebuild failed.
+
+On PAN-OS, neither an empty feed nor `return-error` removes entries the firewall already holds: see *Empty lists*
+under *IP threat intelligence*.
 
 ## Production authentication recommendations
 
@@ -660,6 +676,215 @@ bounded at 50,000 live sources (least recently active are dropped beyond that), 
 tracked per /64 so one subscriber cannot create unlimited identities. Remaining limits: state is per
 process and lost on restart (run one worker), and it only sees the address uvicorn reports (see
 *Production authentication recommendations*).
+
+## IP threat intelligence
+
+A separate subsystem that collects IP addresses and CIDRs from downloadable HTTP feeds and publishes them as
+Palo Alto External Dynamic Lists of type **IP List**. It has its own tables (`intel_*`), worker, API and admin
+pages; the URL lists, the Panorama worker and the importer are unaffected. New in 2.4.0.
+
+### Quick start
+
+    H='X-API-Key: <API_KEY>'; J='Content-Type: application/json'; B=https://edl.example.net
+    curl -X POST $B/v1/intel/lists -H "$H" -H "$J" -d '{"name":"TI-Malware-v4","category":"Malware","address_family":"ipv4"}'
+    curl -X POST $B/v1/intel/sources -H "$H" -H "$J" -d '{"name":"example","feed_url":"https://feeds.example.net/ips.txt",
+         "feed_format":"txt","list_ids":[1],"max_change_percent":50}'
+    curl $B/edl/ip/TI-Malware-v4
+
+The same can be done under **Threat Intelligence** in `/admin`. IPv4 and IPv6 are always separate lists.
+
+### How a refresh works
+
+fetch → parse → normalise → de-duplicate → threshold checks → stage a new generation → activate it in one
+transaction → rebuild only the affected lists. **Until activation nothing changes**: a network, TLS, parse or
+internal error records a `failed` run, a feed that breaks a threshold records a `rejected` run, and in both
+cases the previous generation stays active and published. HTTP 304 records `not_modified` and keeps the
+generation. A successful download always creates a new generation, even if the content is the same.
+
+A list publishes the **union**: an address is listed while at least one enabled source of that list has it in its
+active generation. Disabling a source removes its contribution and keeps its data; enabling it restores it.
+Deleting a source removes its data and history.
+
+### Source settings
+
+| Setting | Default | Notes |
+|---|---|---|
+| `feed_url` | | HTTPS unless `allow_http`. Stored encrypted; query values are shown as `***` |
+| `feed_format` | | `txt`, `csv`, `json` |
+| `format_config` | `{}` | CSV: `column` (name or 0-based index), `has_header` (true), `delimiter`. JSON: `path` (dot separated, to the array), `field` (inside each object) |
+| `refresh_interval_seconds` | 3600 | minimum 60; random jitter is added |
+| `auth_type` | `none` | `basic` (`auth_username`), `bearer`, `header` (`auth_header_name`); secret in `auth_secret` |
+| `headers` | | custom request headers; secret, only the names are shown |
+| `verify_tls` | true | |
+| `allow_http`, `allow_private` | false | see below |
+| `connect_timeout`, `read_timeout` | 10, 60 | seconds |
+| `max_response_bytes` | 20 MiB | after decompression; up to 200 MiB |
+| `min_indicators`, `max_indicators` | none | unique valid addresses |
+| `max_change_percent` | `null` | **change protection**: (added + removed) ÷ current count. `null` = **disabled** (reported as `change_protection: "disabled"`, "off" in the admin pages). Per source only; there is no global value |
+| `min_prefix_v4`, `min_prefix_v6` | 16, 32 | broadest network accepted, see below. 0 = no limit |
+| `allow_empty` | false | accept a feed with nothing in it (see *Empty lists*). A feed with records that yield no address is rejected either way |
+| `list_ids` | `[]` | destination lists |
+
+Authentication secrets, headers and the URL are encrypted with `ENCRYPTION_KEY` and are never returned, shown or
+logged. A key rotation covers them: see **Key rotation** below. Changing a source's server requires entering them
+again.
+
+### What is accepted as an indicator
+
+Addresses and CIDRs, IPv4 and IPv6, written canonically (`x/32` is stored as `x`). Rejected and counted:
+host names, URLs, ranges (`a-b`), netmask notation, CIDRs with host bits set, and anything overlapping
+special-purpose space (private, loopback, link-local, CGNAT, multicast, documentation, benchmarking, reserved;
+for IPv6 everything outside global unicast `2000::/3`). Overlapping CIDRs are not collapsed.
+
+**Broad networks.** One line such as `20.0.0.0/8` would block 16 million addresses, so each source has a minimum
+prefix length: by default `/16` for IPv4 and `/32` for IPv6, anything shorter being rejected. Single addresses are
+never affected, nothing is rewritten, and rejections are counted per run (`indicators_too_broad`, "Too broad" in
+Processing history). To accept a broader feed, lower the value **on that source** (the change and its value are
+audited); this never admits special-purpose space. Some published block lists contain prefixes shorter than the
+defaults, so check that column after adding a source. The limit is per entry: many adjacent `/16`s are still
+accepted.
+
+### Feed retrieval security
+
+Every address a feed host resolves to is checked, the connection is made to the checked address (TLS still
+verifies the host name), and each redirect is checked again (at most `INTEL_MAX_REDIRECTS`; no HTTPS → HTTP;
+credentials are not sent to another origin). Loopback, link-local and cloud metadata addresses are always
+refused; private addresses need `allow_private` on that source. **Proxy environment variables are ignored**, so
+the server needs a direct route to the feeds.
+
+### The feeds: `GET /edl/ip/<list>`
+
+`text/plain`, one address per line in numeric order, with `ETag`, `Last-Modified` and `304` support. It uses the
+same basic authentication, publishing switch and empty-list behaviour as the URL feeds. `404` unknown list;
+`503` when publishing is disabled, the list is disabled, or nothing has ever been published for it.
+
+**PAN-OS 11.1 capacity** is a firewall-wide total over all external IP lists: 150,000 addresses on PA-3200,
+PA-5200 and PA-7000, 50,000 on other models; a subnet counts once, and entries over the limit are ignored by the
+firewall (the documentation does not say which ones). **This application never truncates a list.** Set
+`INTEL_FIREWALL_IP_CAPACITY` to your model's figure: the Overview and Lists pages warn when a list, or all lists
+together, exceed it, and the API reports `exceeds_firewall_capacity`.
+See [IP address list format](https://docs.paloaltonetworks.com/pan-os/11-1/pan-os-admin/policy/use-an-external-dynamic-list-in-policy/formatting-guidelines-for-an-external-dynamic-list/ip-address-list).
+This has not been tested against a real firewall.
+
+**An empty list does not withdraw anything on the firewall** (see *Empty lists* below). Also note that PAN-OS stops
+enforcing a list when authentication to it fails.
+
+### Empty lists
+
+**Firewall behaviour (PAN-OS 11.1 documentation).** An external dynamic list must contain entries. If a list has
+none, the firewall fails to refresh it **and keeps using what it last retrieved**; to stop using a list, Palo Alto
+says to remove the policy reference rather than leave the list blank
+([External Dynamic List](https://docs.paloaltonetworks.com/pan-os/11-1/pan-os-admin/policy/use-an-external-dynamic-list-in-policy/external-dynamic-list)).
+**So withdrawn addresses can stay blocked (or allowed) on the firewall indefinitely, while this application shows the
+list as empty.** The same applies to the URL lists. This has not been tested on a real firewall.
+
+| What the application serves | When | Firewall keeps old entries? |
+|---|---|---|
+| `200`, empty body | nothing is eligible, behaviour `publish-empty` (default) | yes (documented) |
+| `200`, previous entries | nothing is eligible, behaviour `keep-previous`; the list shows as *retained* | the application keeps publishing them |
+| `503` | behaviour `return-error`, list or publishing disabled, or nothing published yet | expected (the documentation covers an unreachable server, not HTTP error codes) |
+
+**What can empty a list**
+
+- Administrator changes: disabling or deleting its sources, removing them from the list.
+- Pointing the list at a new source **before that source has succeeded once**, while removing the old one. The list is
+  published empty even if the new source's refresh is failing.
+- A **successful** refresh in which all addresses of one family disappear (for example every IPv4 line), or are all
+  refused while another family remains. Empty-feed protection works per source, not per list: set
+  `max_change_percent` or `min_indicators`.
+- A source with `allow_empty` receiving a feed with nothing in it.
+
+**What cannot:** a failed, rejected or not-modified refresh, a failed rebuild, or a restart. The source keeps its
+previous generation and the list its previous snapshot.
+
+**Intentionally empty or failed?** A network, TLS, HTTP or parse error is always a failure. An empty or entirely
+refused feed is rejected. With `allow_empty` on, however, a `200` response with no records (zero bytes, only
+comments, a CSV header, `[]`) **is taken as intentional: the application cannot tell it from a broken upstream**, and
+`min_indicators` and change protection do not apply to it. (CSV or JSON records without an address value are not
+"nothing" and are rejected.) Leave `allow_empty` off unless the provider really publishes empty feeds.
+
+**When a list is empty or retained**
+
+1. See which: the Overview and Lists pages, or `published_empty` / `retained` in `GET /v1/intel/lists`.
+2. Find why in Processing history and the audit log: source changes, or a successful run with many removals.
+3. **Unintended:** re-enable or restore the source, or fix the feed or thresholds and *Fetch now*. Confirm the feed has
+   entries. There is no rollback to an earlier generation or snapshot.
+4. **Intended:** remove the list from the security policy rules that use it and commit on the firewall or Panorama.
+   Then check on the firewall that nothing still references it. Emptying, disabling or `return-error` is not enough.
+5. **Replacing a source:** add the new one to the list, wait for its first successful run, then remove the old one.
+
+### API (`/v1/intel`, header `X-API-Key`)
+
+| Method | Path |
+|---|---|
+| GET, POST | `/v1/intel/sources` |
+| GET, PATCH, DELETE | `/v1/intel/sources/{id}` |
+| POST | `/v1/intel/sources/{id}/fetch` (queues a refresh, 202) |
+| GET | `/v1/intel/sources/{id}/runs`, `/v1/intel/sources/{id}/generations` |
+| GET, POST | `/v1/intel/lists` |
+| GET, PATCH | `/v1/intel/lists/{id}` |
+| GET | `/v1/intel/indicators` (`family`, `list_id`, `source_id`, `q` prefix, `limit`, `offset`) |
+| GET | `/v1/intel/indicators/{address or CIDR}` (all reporting sources and lists) |
+
+A list's name and address family cannot be changed, and lists cannot be deleted (disable them).
+
+### Worker settings (environment only)
+
+| Variable | Default | |
+|---|---|---|
+| `INTEL_ENABLED` | true | run the worker in this process |
+| `INTEL_FETCH_CONCURRENCY` | 5 | sources refreshed at once |
+| `INTEL_POLL_SECONDS` | 10 | how often due sources are looked for |
+| `INTEL_SCHEDULE_JITTER` | 0.1 | fraction of the interval added at random |
+| `INTEL_FETCH_DEADLINE_SECONDS` | 600 | whole-download limit |
+| `INTEL_MAX_REDIRECTS` | 3 | |
+| `INTEL_LEASE_SECONDS` | 120 | how soon a dead worker's source is taken over (renewed while the worker lives) |
+| `INTEL_FIREWALL_IP_CAPACITY` | 50000 | capacity warning threshold; nothing is cut |
+| `INTEL_GENERATION_RETENTION` | 3 | generations kept per source, including the active one |
+| `INTEL_RUN_RETENTION_DAYS` | 30 | run history |
+| `INTEL_SNAPSHOT_RETENTION` | 5 | published versions kept per list |
+
+Sources are coordinated by a lease in the database, so two workers never refresh one source at once. A live
+refresh renews its lease; after a crash or kill the lease expires within `INTEL_LEASE_SECONDS`, the run is recorded
+as failed, its staged data is discarded and the source is refreshed again. The previous data stays published
+throughout. A manual fetch requested while a source is running starts when that run ends.
+
+### Installing and upgrading
+
+Fresh install: follow **Run** above; the tables are created at first start. Upgrade from 2.3.1:
+
+1. Back up the database: `docker compose exec db pg_dump -U edl edl > edl-backup.sql`
+2. Replace the application files, then `docker compose up -d --build`.
+3. `docker compose logs app` shows eight `schema: created table intel_…` lines; `/edl/<name>` is unchanged.
+
+There is nothing to run by hand: schema changes are applied by the startup step in `app/migrations.py` (see
+**Database migrations**), which is safe to repeat. The change is additive (no existing table is altered), so going back to 2.3.1 only leaves the `intel_*` tables unused.
+
+### Not included
+
+DNSBL/RBL, STIX/TAXII, commercial APIs, scoring or quorum, manual allow/deny, CIDR collapsing, expiry policies,
+rollback to an earlier generation, alerting. Feeds are reached directly (no proxy support). Addresses no source
+reports any more remain in `intel_indicators` as history and are not purged.
+
+### Tests
+
+    pytest tests                                                     # SQLite, mocked feeds
+    EDL_PG_URL=postgresql://user:pw@host:5432/postgres pytest tests  # also PostgreSQL
+    EDL_PG_URL=... EDL_INTEL_SCALE=1 pytest tests/test_intel_postgres.py -s   # benchmarks, several minutes
+
+## Release notes 2.4.0
+
+- **New:** the *IP threat intelligence* subsystem: HTTP feed sources (TXT, CSV, JSON), source generations with
+  provenance, union aggregation into IPv4 and IPv6 lists, `GET /edl/ip/<list>`, the `/v1/intel` API and the
+  **Threat Intelligence** admin pages. See *IP threat intelligence* for its settings, safeguards and limits.
+- **Changed:** `python -m app.keytool status | reencrypt`, the startup re-encryption and the admin warnings also
+  cover feed source secrets.
+- **Changed:** the URL list settings and EDL page now warn that PAN-OS keeps its old entries when a list is empty
+  (warning text only; publication is unchanged).
+- **Schema:** eight new `intel_*` tables, created at startup; no existing table is altered.
+- **Settings:** optional `INTEL_*` environment variables. No new required variables and no dependency changes.
+- **Unchanged:** URL lists, their feeds and APIs, Panorama classification and importer 2.1.1.
+- **Upgrade and roll back:** see *Installing and upgrading* under *IP threat intelligence*.
 
 ## Release notes 2.3.1
 

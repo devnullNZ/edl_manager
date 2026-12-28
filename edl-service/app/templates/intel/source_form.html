@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}{{ source.name if source else 'Add source' }}{% endblock %}
+{% macro text(key, label, help='', type='text') -%}
+<div class="row"><label for="{{ key }}">{{ label }}</label><div><input type="{{ type }}" id="{{ key }}" name="{{ key }}" value="{{ v[key] if v[key] is not none else '' }}"{% if type == 'number' %} step="any"{% endif %}></div>{% if help %}<p class="help">{{ help }}</p>{% endif %}</div>
+{%- endmacro %}
+{% macro check(key, label, help='') -%}
+<div class="row"><label for="{{ key }}">{{ label }}</label><div><input type="checkbox" id="{{ key }}" name="{{ key }}" {% if v[key] %}checked{% endif %}></div>{% if help %}<p class="help">{{ help }}</p>{% endif %}</div>
+{%- endmacro %}
+{% block content %}
+<h1>{{ 'Edit source' if source else 'Add source' }}</h1>
+{% if errors %}<div class="banner err"><strong>Not saved:</strong><ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>{% endif %}
+<form method="post" action="/admin/intel/sources{{ '/%d' % source.id if source }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf }}">
+  <fieldset><legend>Source</legend>
+    {{ text('name', 'Name') }}
+    {{ text('description', 'Description') }}
+    {{ check('enabled', 'Enabled') }}
+    {{ text('feed_url', 'Feed URL', 'HTTPS unless plain HTTP is allowed below. Query values are masked after saving; leave the masked URL to keep them.') }}
+    {{ text('refresh_interval_seconds', 'Refresh interval (seconds)', '', 'number') }}
+    <div class="row"><label for="feed_format">Feed format</label><div><select id="feed_format" name="feed_format">
+      {% for f in ['txt', 'csv', 'json'] %}<option value="{{ f }}" {% if v.feed_format == f %}selected{% endif %}>{{ f | upper }}</option>{% endfor %}</select></div></div>
+    {{ text('csv_column', 'CSV column', 'CSV only: header name, or index starting at 0.') }}
+    {{ check('csv_has_header', 'CSV has a header row') }}
+    {{ text('csv_delimiter', 'CSV delimiter') }}
+    {{ text('json_path', 'JSON path', 'JSON only: dot-separated keys to the array, e.g. data.items. Empty if the array is the top level.') }}
+    {{ text('json_field', 'JSON field', 'JSON only: field holding the address when the array holds objects.') }}
+  </fieldset>
+  <fieldset><legend>Destination lists</legend>
+    <div class="checks">{% for l in lists %}<label><input type="checkbox" name="list_ids" value="{{ l.id }}" {% if l.id in v.lists | map(attribute='id') | list %}checked{% endif %}>{{ l.name }} (IPv{{ l.address_family }})</label>
+    {% else %}<span class="muted">No lists yet: create them under Aggregated lists.</span>{% endfor %}</div>
+  </fieldset>
+  <fieldset><legend>Safety thresholds</legend>
+    {{ text('min_indicators', 'Minimum indicators', 'Empty = no limit.', 'number') }}
+    {{ text('max_indicators', 'Maximum indicators', 'Empty = no limit.', 'number') }}
+    {% if not v.change_protection %}<div class="banner warn">Change protection is <strong>off</strong> for this source: any size of change to the feed is accepted.</div>{% endif %}
+    {{ check('change_protection', 'Change protection', 'Reject a refresh that changes too much. Set for this source only; there is no global value.') }}
+    {{ text('max_change_percent', 'Maximum change (%)', '(added + removed) against the current generation. Required when change protection is on.', 'number') }}
+    {{ check('allow_empty', 'Accept an empty feed', 'Off: an empty feed never replaces indicators already held. A feed with records that yield no address is always rejected. On: a zero-byte or comment-only response is accepted and withdraws this source&#39;s addresses, bypassing the minimum count and change protection.') }}
+    {{ text('min_prefix_v4', 'Broadest IPv4 prefix', 'Networks broader than this are rejected (16 rejects /15 and shorter). Single addresses always pass. 0 = no limit.', 'number') }}
+    {{ text('min_prefix_v6', 'Broadest IPv6 prefix', 'As above, for IPv6. Lowering either value lets one feed line block a very large range.', 'number') }}
+  </fieldset>
+  <fieldset><legend>Authentication and headers</legend>
+    <div class="row"><label for="auth_type">Authentication</label><div><select id="auth_type" name="auth_type">
+      {% for a in ['none', 'basic', 'bearer', 'header'] %}<option value="{{ a }}" {% if v.auth_type == a %}selected{% endif %}>{{ a }}</option>{% endfor %}</select></div></div>
+    {{ text('auth_username', 'Username (basic)') }}
+    {{ text('auth_header_name', 'Header name (header)') }}
+    <div class="row"><label for="auth_secret">Password / token</label><div><input type="password" id="auth_secret" name="auth_secret" autocomplete="new-password"
+      placeholder="{{ '•••••••• configured: type to replace' if source and source.auth_secret else 'not set' }}"></div></div>
+    <div class="row"><label for="headers">Custom headers</label><div><textarea id="headers" name="headers" placeholder="Name: value"></textarea>
+      {% if source and source.headers %}<div class="muted">Headers are stored{% if v.header_names %} ({{ v.header_names | join(', ') }}){% endif %}. Leave empty to keep them.</div>
+      <label class="inline"><input type="checkbox" name="clear_headers">Remove stored headers</label>{% endif %}</div></div>
+  </fieldset>
+  <fieldset><legend>Connection</legend>
+    {{ check('verify_tls', 'Verify TLS certificate') }}
+    {{ check('allow_http', 'Allow plain HTTP') }}
+    {{ check('allow_private', 'Allow private destinations', 'Only for feeds on your own network. Loopback, link-local and cloud metadata addresses are always refused.') }}
+    {{ text('connect_timeout', 'Connection timeout (seconds)', '', 'number') }}
+    {{ text('read_timeout', 'Read timeout (seconds)', '', 'number') }}
+    {{ text('max_response_bytes', 'Maximum response size (bytes)', '', 'number') }}
+  </fieldset>
+  <button class="primary">Save</button> <a class="btn" href="/admin/intel/sources">Cancel</a>
+</form>
+{% endblock %}

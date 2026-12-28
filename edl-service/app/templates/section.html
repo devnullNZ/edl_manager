@@ -20,6 +20,8 @@
   <div class="card">
     <h2>Published feeds</h2>
     <p class="muted">Firewalls fetch <code>/edl/&lt;list name&gt;</code>{% if settings.edl_endpoint %} and, for the primary list, <code>{{ settings.edl_endpoint }}</code>{% endif %}. Plain text, one entry per line.</p>
+    {% set empty = extra.snapshots | selectattr('entry_count', 'equalto', 0) | list %}
+    {% if empty %}<div class="banner warn">Empty: {% for snap in empty %}<code>{{ snap.list_name }}</code>{{ ', ' if not loop.last }}{% endfor %}. PAN-OS 11.1 does not accept an empty list: firewalls <strong>keep the entries they last downloaded</strong>. To stop enforcing them, remove the list from the security policy.</div>{% endif %}
     {% if extra.snapshots %}
     <table><thead><tr><th>List</th><th>Published</th><th>Eligible now</th><th>Not published (limit)</th><th>Generated</th><th>Serving</th></tr></thead><tbody>
       {% for snap in extra.snapshots %}<tr>

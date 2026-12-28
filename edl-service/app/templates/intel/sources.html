@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Feed sources{% endblock %}
+{% block content %}
+<h1>Feed sources</h1>
+<p><a class="btn" href="/admin/intel/sources/new">Add source</a></p>
+<div class="card"><table>
+  <thead><tr><th>Source</th><th>Feed</th><th>Lists</th><th>Indicators</th><th>Last run</th><th>Last success</th><th></th></tr></thead>
+  <tbody>
+  {% for s in sources %}<tr>
+    <td><a href="/admin/intel/sources/{{ s.id }}">{{ s.name }}</a><br>{% if s.enabled %}<span class="tag">enabled</span>{% else %}<span class="tag muted">disabled</span>{% endif %}</td>
+    <td><code>{{ s.feed_url }}</code><div class="muted">{{ s.feed_format | upper }} · every {{ s.refresh_interval_seconds }} s</div>
+      <div class="muted">Change protection: {% if s.change_protection == 'enabled' %}{{ s.max_change_percent }}%{% else %}<span class="tag warn">off</span>{% endif %} · broadest /{{ s.min_prefix_v4 }}, IPv6 /{{ s.min_prefix_v6 }}</div></td>
+    <td>{% for l in s.lists %}{{ l.name }}<br>{% endfor %}</td>
+    <td>{{ s.indicator_count if s.indicator_count is not none else '–' }}</td>
+    <td>{% if s.running %}<span class="tag warn">running</span>{% elif s.fetch_requested %}<span class="tag warn">queued</span>{% endif %}
+      {% if s.last_status %}<span class="tag {{ 'err' if s.last_status in ('failed', 'rejected') }}">{{ s.last_status }}</span>{% endif %}
+      {% if s.last_error %}<div class="muted">{{ s.last_error }}</div>{% endif %}
+      <a href="/admin/intel/history?source={{ s.id }}">history</a></td>
+    <td>{{ s.last_success_at | localtime }}</td>
+    <td><div class="actions">
+      <form method="post" action="/admin/intel/sources/{{ s.id }}/fetch"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>Fetch now</button></form>
+      <form method="post" action="/admin/intel/sources/{{ s.id }}/toggle"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>{{ 'Disable' if s.enabled else 'Enable' }}</button></form>
+    </div>
+    <details><summary>Delete</summary><form method="post" action="/admin/intel/sources/{{ s.id }}/delete">
+      <span class="muted">Removes its indicators from every list, and its history.</span>
+      <input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Delete {{ s.name }}</button></form></details></td>
+  </tr>
+  {% else %}<tr><td colspan="7" class="muted">No sources yet. Create the lists first, then add sources.</td></tr>{% endfor %}
+  </tbody>
+</table></div>
+{% endblock %}

@@ -3,14 +3,17 @@
 status    show, per stored secret, whether it can be decrypted and with which key (never the value)
 reencrypt re-encrypt every secret readable with ENCRYPTION_KEY_PREVIOUS (or the v1 SECRET_KEY-derived
           key) under the current ENCRYPTION_KEY. Unreadable secrets are reported and left untouched.
+
+Both commands cover the settings and the threat intelligence feed sources.
 """
 import sys
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 
 from . import db as dbmod
 from . import settings_store
 from .db import AppSetting
+from .intel import rekey
 
 
 def collect(session) -> dict[str, str]:
@@ -45,6 +48,13 @@ def main(argv: list[str]) -> int:
                         row.value = settings_store.encrypt(plain)
             session.commit()
         states = collect(session)
+        if inspect(session.get_bind()).has_table("intel_sources"):
+            report = (rekey.reencrypt if cmd == "reencrypt" else rekey.examine)(session)
+            states.update({f"intel source '{name}' {field}": state
+                           for (name, field), state in report.states.items()})
+            if cmd == "reencrypt":
+                print(f"feed source secrets: {report.reencrypted} re-encrypted, {report.failed} failed, "
+                      f"{report.untouched} left as they were (their source has an unreadable value)")
     if not states:
         print("no secrets stored")
     for key, state in sorted(states.items()):

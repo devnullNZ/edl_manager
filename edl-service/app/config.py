@@ -60,6 +60,19 @@ class Settings(BaseSettings):
     # Set false only when serving the admin page over plain http (local development).
     admin_cookie_secure: bool = True
 
+    # ------------------------------------------------------------------ threat intelligence (environment only)
+    intel_enabled: bool = True                     # run the background worker
+    intel_fetch_concurrency: int = Field(5, ge=1, le=32)
+    intel_poll_seconds: int = Field(10, ge=1, le=3600)
+    intel_schedule_jitter: float = Field(0.1, ge=0, le=1)        # fraction of the refresh interval added at random
+    intel_fetch_deadline_seconds: int = Field(600, ge=10, le=7200)
+    intel_lease_seconds: int = Field(120, ge=15, le=3600)        # renewed while a refresh is alive
+    intel_firewall_ip_capacity: int = Field(50_000, ge=1)        # warning threshold only; nothing is cut
+    intel_max_redirects: int = Field(3, ge=0, le=10)
+    intel_generation_retention: int = Field(3, ge=1, le=100)     # per source, including the active one
+    intel_run_retention_days: int = Field(30, ge=1, le=3650)
+    intel_snapshot_retention: int = Field(5, ge=1, le=100)       # per list
+
     # ------------------------------------------------------------------ general
     app_name: str = Field("EDL Publisher", min_length=1, max_length=80)
     app_description: str = Field("External Dynamic List publisher for Palo Alto firewalls", max_length=300)

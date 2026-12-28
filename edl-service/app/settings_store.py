@@ -127,7 +127,7 @@ SECTIONS: tuple[Section, ...] = (
               "Upper bound on published entries; the oldest entries are kept. 0 means no limit.",
               unit="entries"),
         Field("edl_empty_behaviour", "Empty list behaviour", "choice",
-              "When no valid entries remain: publish-empty serves an empty list; keep-previous keeps serving "
+              "When no valid entries remain: publish-empty serves an empty list (PAN-OS firewalls then keep their old entries); keep-previous keeps serving "
               "the last non-empty list; return-error answers HTTP 503.",
               choices=("publish-empty", "keep-previous", "return-error")),
         Field("edl_user", "Feed username", "str",
@@ -536,8 +536,8 @@ def disruptive_reasons(old: Settings, new: Settings) -> list[str]:
         r.append(f"The maximum entry count drops to {new.edl_max_entries}: newer entries beyond it will be "
                  "removed from the published list.")
     if old.edl_empty_behaviour != new.edl_empty_behaviour and new.edl_empty_behaviour == "publish-empty":
-        r.append("An empty result will now be published as an empty list, which removes all blocked entries "
-                 "from firewalls.")
+        r.append("An empty result will now be published as an empty list. PAN-OS 11.1 does not accept an empty "
+                 "list: firewalls keep the entries they last downloaded until the list is removed from policy.")
     if old.classification_enabled and not new.classification_enabled:
         r.append("Classification will be switched off: high-risk URLs will no longer be filtered out, and "
                  "currently excluded entries will be published.")

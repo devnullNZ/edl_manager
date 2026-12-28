@@ -11,6 +11,8 @@ from sqlalchemy import Boolean, Integer, bindparam, DateTime, String, Text, insp
 from sqlalchemy.engine import Engine
 
 from .db import Base
+from .intel import models as _intel_models  # noqa: F401 - registers the intel_* tables
+from .intel.validation import DEFAULT_MIN_PREFIX_V4, DEFAULT_MIN_PREFIX_V6
 
 log = logging.getLogger("edl")
 
@@ -31,6 +33,16 @@ ADDITIVE_COLUMNS = [
     ("sync_sessions", "received_invalid", Integer()),
     ("sync_chunks", "invalid", Integer()),
     ("sync_staged", "pos", Integer()),
+    ("intel_sources", "min_prefix_v4", Integer()),                      # v2.4.0 (working-tree tables)
+    ("intel_sources", "min_prefix_v6", Integer()),
+    ("intel_source_runs", "indicators_too_broad", Integer()),
+]
+
+# (table, column, value) for rows that existed before the column; each statement only touches NULLs
+BACKFILLS = [
+    ("intel_sources", "min_prefix_v4", DEFAULT_MIN_PREFIX_V4),
+    ("intel_sources", "min_prefix_v6", DEFAULT_MIN_PREFIX_V6),
+    ("intel_source_runs", "indicators_too_broad", 0),
 ]
 
 ADDITIVE_INDEXES = [("ix_entries_reclass_job_id", "entries", "reclass_job_id")]
@@ -60,6 +72,11 @@ def run_migrations(engine: Engine) -> list[str]:
             with engine.begin() as conn:
                 conn.execute(text(f"CREATE INDEX IF NOT EXISTS {name} ON {table} ({column})"))
             applied.append(f"created index {name}")
+    for table, column, value in BACKFILLS:
+        with engine.begin() as conn:
+            n = conn.execute(text(f"UPDATE {table} SET {column} = :v WHERE {column} IS NULL"), {"v": value}).rowcount
+        if n:
+            applied.append(f"backfilled {table}.{column} for {n} row(s)")
     applied += migrate_data(engine)
     for line in applied:
         log.info("schema: %s", line)

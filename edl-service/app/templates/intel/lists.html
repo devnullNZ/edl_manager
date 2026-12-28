@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}Aggregated lists{% endblock %}
+{% block content %}
+<h1>Aggregated lists</h1>
+<p class="muted">An address is published when at least one enabled source of the list currently reports it.</p>
+{% if errors %}<div class="banner err"><strong>Not saved:</strong><ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>{% endif %}
+{% include "intel/capacity.html" %}
+<div class="card"><table>
+  <thead><tr><th>List</th><th>Category</th><th>Family</th><th>State</th><th>Indicators</th><th>Published</th><th>Sources</th></tr></thead>
+  <tbody>
+  {% for l in lists %}<tr>
+    <td><code>{{ l.name }}</code><div class="muted"><code>{{ l.url }}</code></div></td>
+    <td>{{ l.category }}</td><td>IPv{{ l.address_family[-1] }}</td>
+    <td>{% if l.enabled %}<span class="tag">enabled</span>{% else %}<span class="tag muted">disabled</span>{% endif %}
+      {% if l.rebuild_pending and l.enabled %}<span class="tag warn">rebuild pending</span>{% endif %}
+      {% if l.retained %}<span class="tag warn">retained</span><div class="muted">{{ l.note }}</div>{% endif %}
+      {% if l.last_error %}<div class="tag err">{{ l.last_error }}</div>{% endif %}</td>
+    <td>{{ l.indicator_count if l.indicator_count is not none else '–' }}{% if l.indicator_count is none %}<div class="muted">nothing published yet: the feed answers 503</div>{% endif %}{% if l.exceeds_firewall_capacity %}<br><span class="tag err">over capacity</span>{% endif %}{% if l.published_empty %}<br><span class="tag warn">empty</span>{% endif %}</td>
+    <td>{{ l.published_at | localtime }}{% if l.etag %}<div class="muted"><code>{{ l.etag }}</code></div>{% endif %}</td>
+    <td>{% for s in l.sources %}{{ s.name }}{% if not s.enabled %} (disabled){% endif %}<br>{% endfor %}
+      <details><summary>Edit</summary><form method="post" action="/admin/intel/lists/{{ l.id }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf }}">
+        <input type="text" name="category" value="{{ l.category }}" placeholder="category" aria-label="Category">
+        <input type="text" name="description" value="{{ l.description }}" placeholder="description" aria-label="Description">
+        <label class="inline"><input type="checkbox" name="enabled" {% if l.enabled %}checked{% endif %}>Enabled</label>
+        {% for s in all_sources %}<label class="inline"><input type="checkbox" name="source_ids" value="{{ s.id }}" {% if s.id in l.sources | map(attribute='id') | list %}checked{% endif %}>{{ s.name }}</label>{% endfor %}
+        <button>Save</button></form></details></td>
+  </tr>
+  {% else %}<tr><td colspan="7" class="muted">No lists yet.</td></tr>{% endfor %}
+  </tbody>
+</table></div>
+<form method="post" action="/admin/intel/lists">
+  <input type="hidden" name="csrf_token" value="{{ csrf }}">
+  <fieldset><legend>Add list</legend>
+    <div class="row"><label for="name">Name</label><div><input type="text" id="name" name="name" placeholder="TI-Malware-v4"></div></div>
+    <div class="row"><label for="category">Category</label><div><input type="text" id="category" name="category"></div></div>
+    <div class="row"><label for="description">Description</label><div><input type="text" id="description" name="description"></div></div>
+    <div class="row"><label for="address_family">Address family</label><div><select id="address_family" name="address_family"><option value="ipv4">IPv4</option><option value="ipv6">IPv6</option></select></div></div>
+    <div class="row"><span class="lab">Sources</span><div class="checks">{% for s in all_sources %}<label><input type="checkbox" name="source_ids" value="{{ s.id }}">{{ s.name }}</label>{% endfor %}</div></div>
+    <button class="primary">Add list</button>
+  </fieldset>
+</form>
+{% endblock %}
