@@ -1,3 +1,10 @@
 .venv
 .env
 
+# Python caches, bytecode and virtual environments (.venv is listed above)
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+venv/
