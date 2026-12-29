@@ -8,6 +8,7 @@ Two layers:
   the application starts, missing settings are seeded from the environment (if provided)
   or the defaults below. Afterwards only the admin page / admin API change them.
 """
+import ipaddress
 import logging
 import os
 import re
@@ -59,6 +60,31 @@ class Settings(BaseSettings):
     encryption_key_previous: str = ""
     # Set false only when serving the admin page over plain http (local development).
     admin_cookie_secure: bool = True
+
+    # ------------------------------------------------------------------ threat intelligence (environment only)
+    intel_enabled: bool = True                     # run the background worker
+    intel_fetch_concurrency: int = Field(5, ge=1, le=32)
+    intel_poll_seconds: int = Field(10, ge=1, le=3600)
+    intel_schedule_jitter: float = Field(0.1, ge=0, le=1)        # fraction of the refresh interval added at random
+    intel_fetch_deadline_seconds: int = Field(600, ge=10, le=7200)
+    intel_lease_seconds: int = Field(120, ge=15, le=3600)        # renewed while a refresh is alive
+    intel_firewall_ip_capacity: int = Field(50_000, ge=1)        # warning threshold only; nothing is cut
+    intel_max_redirects: int = Field(3, ge=0, le=10)
+    intel_generation_retention: int = Field(3, ge=1, le=100)     # per source, including the active one
+    intel_run_retention_days: int = Field(30, ge=1, le=3650)
+    intel_snapshot_retention: int = Field(5, ge=1, le=100)       # per list
+    # DNSBL scans
+    intel_dnsbl_concurrency: int = Field(2, ge=1, le=16)          # providers scanned at once
+    intel_dnsbl_batch_size: int = Field(500, ge=10, le=2000)      # queries between health checks and commits
+    intel_dnsbl_max_candidates: int = Field(200_000, ge=1, le=2_000_000)
+    intel_dnsbl_max_scan_seconds: int = Field(86_400, ge=60, le=7 * 86_400)
+    intel_dnsbl_cache_retention_days: int = Field(7, ge=0, le=365)  # for addresses that stopped being candidates
+    intel_dnsbl_resolvers: str = ""                               # comma separated IPs; empty = system resolver
+    # TAXII synchronisation
+    intel_taxii_concurrency: int = Field(2, ge=1, le=16)          # collections synchronised at once
+    intel_taxii_max_retrieval_seconds: int = Field(3600, ge=60, le=86_400)
+    intel_taxii_overlap_seconds: int = Field(300, ge=0, le=86_400)  # re-read this much before the last position
+    intel_taxii_tombstone_days: int = Field(90, ge=1, le=3650)    # objects a full retrieval no longer returns
 
     # ------------------------------------------------------------------ general
     app_name: str = Field("EDL Publisher", min_length=1, max_length=80)
@@ -147,6 +173,14 @@ class Settings(BaseSettings):
     audit_api_submissions: bool = True
 
     # ------------------------------------------------------------------ validators
+    @field_validator("intel_dnsbl_resolvers")
+    @classmethod
+    def _resolvers(cls, v: str) -> str:
+        for item in v.split(","):
+            if item.strip():
+                ipaddress.ip_address(item.strip())      # ValueError stops startup with a clear message
+        return v
+
     @field_validator("app_timezone")
     @classmethod
     def _tz(cls, v: str) -> str:

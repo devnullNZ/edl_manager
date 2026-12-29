@@ -561,19 +561,19 @@ class TestTrackersUseCleanup:
 # =========================================================================== 5. version
 class TestVersion:
     def test_version_constant(self):
-        assert __version__ == "2.3.1"
+        assert __version__ == "2.6.0"
 
     def test_openapi_reports_current_version(self, client):
-        assert client.main.app.version == "2.3.1"
-        assert client.main.app.openapi()["info"]["version"] == "2.3.1"
-        assert client.get("/openapi.json").json()["info"]["version"] == "2.3.1"
+        assert client.main.app.version == "2.6.0"
+        assert client.main.app.openapi()["info"]["version"] == "2.6.0"
+        assert client.get("/openapi.json").json()["info"]["version"] == "2.6.0"
 
     def test_healthz_reports_version(self, client):
-        assert client.get("/healthz").json()["version"] == "2.3.1"
+        assert client.get("/healthz").json()["version"] == "2.6.0"
 
     def test_documentation_identifies_the_release(self):
         readme = Path(__file__).resolve().parent.parent.joinpath("README.md").read_text()
-        assert "2.3.1" in readme.split("\n## ", 1)[0] and "Upgrading from v2.1.0" in readme and "Upgrading from v2.1.1" in readme
+        assert "2.6.0" in readme.split("\n## ", 1)[0] and "Upgrading from v2.1.0" in readme and "Upgrading from v2.1.1" in readme
 
     def test_no_stale_version_strings(self):
         for p in Path(__file__).resolve().parent.parent.joinpath("app").glob("*.py"):

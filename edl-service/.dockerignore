@@ -1,0 +1,44 @@
+# Docker build context for this directory.
+#
+# Allow-list: only what the Dockerfile copies is sent. A new COPY or ADD needs a matching "!" line here.
+*
+!requirements.txt
+!app
+
+# Never sent, even from inside the allowed paths.
+# local configuration and secrets
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+# Git metadata
+**/.git
+**/.git*
+# Python and test caches, bytecode, coverage and other test output
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.coverage
+**/.coverage.*
+**/coverage.xml
+**/htmlcov
+# virtual environments
+**/.venv
+**/venv
+# editors and IDEs
+**/.idea
+**/.vscode
+**/*.swp
+**/*.swo
+**/*~
+**/.DS_Store
+# logs, temporary files and local databases
+**/*.log
+**/*.tmp
+**/*.bak
+**/*.orig
+**/*.db
+**/*.sqlite
+**/*.sqlite3

@@ -25,6 +25,15 @@ from .auth import basic, edl_auth, require_api_key
 from .config import get_bootstrap, get_settings
 from .db import AllowedHost, Entry, EntrySource, get_db
 from .engine import processing_engine
+from .intel.admin import router as intel_admin_router
+from .intel.api import feed_router as intel_feed_router
+from .intel.api import router as intel_api_router
+from .intel import rekey
+from .intel.dnsbl.admin import router as intel_dnsbl_admin_router
+from .intel.dnsbl.api import router as intel_dnsbl_api_router
+from .intel.scheduler import intel_engine
+from .intel.taxii.admin import router as intel_taxii_admin_router
+from .intel.taxii.api import router as intel_taxii_api_router
 from .panorama import PanoramaError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -46,6 +55,12 @@ def init_app(engine_, session_factory) -> None:
             log.error("secret setting %s %s", key, settings_store.UNREADABLE_HELP)
         if settings_store.secrets_awaiting_rotation():
             log.warning("secrets still under the previous key: %s", ", ".join(settings_store.secrets_awaiting_rotation()))
+        keys = rekey.reencrypt(db)  # after a key rotation, like the settings above
+        if keys.reencrypted:
+            log.info("%d feed source secret(s) re-encrypted with the current ENCRYPTION_KEY", keys.reencrypted)
+        if keys.failed:
+            log.error("%d feed source secret(s) could not be re-encrypted; see: python -m app.keytool status",
+                      keys.failed)
         service.reconcile_wildcards(db)  # wildcard policy + public-suffix rule for entries stored by older versions
         service.rebuild_snapshots(db)  # also creates feeds for databases upgraded from older versions
     runtime.apply_runtime()
@@ -68,7 +83,9 @@ async def lifespan(app: FastAPI):
         except PanoramaError as exc:  # fixable from the admin page, so don't refuse to start
             log.error("Panorama is not usable yet: %s", exc)
     processing_engine.start()
+    intel_engine.start()
     yield
+    await intel_engine.stop()
     await processing_engine.stop()
 
 
@@ -83,6 +100,13 @@ app.add_middleware(
 )
 app.include_router(admin_router)
 app.include_router(admin_api_router)
+app.include_router(intel_admin_router)
+app.include_router(intel_api_router)
+app.include_router(intel_feed_router)
+app.include_router(intel_dnsbl_admin_router)
+app.include_router(intel_dnsbl_api_router)
+app.include_router(intel_taxii_admin_router)
+app.include_router(intel_taxii_api_router)
 
 
 def _check_list(name: str) -> str:

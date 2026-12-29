@@ -86,6 +86,13 @@
   <a href="/admin/entries" class="{{ 'on' if active == 'entries' }}">Entries</a>
   <a href="/admin/wildcards" class="{{ 'on' if active == 'wildcards' }}">Wildcards</a>
   <a href="/admin/sync" class="{{ 'on' if active == 'sync' }}">Sync</a>
+  <div class="navhead">Threat Intelligence</div>
+  <a href="/admin/intel" class="{{ 'on' if active == 'intel' }}">Intelligence overview</a>
+  <a href="/admin/intel/sources" class="{{ 'on' if active == 'intel-sources' }}">Feed sources</a>
+  <a href="/admin/intel/dnsbl" class="{{ 'on' if active == 'intel-dnsbl' }}">DNSBL providers</a>
+  <a href="/admin/intel/taxii" class="{{ 'on' if active == 'intel-taxii' }}">TAXII sources</a>
+  <a href="/admin/intel/lists" class="{{ 'on' if active == 'intel-lists' }}">Aggregated lists</a>
+  <a href="/admin/intel/history" class="{{ 'on' if active == 'intel-history' }}">Processing history</a>
   <div class="navhead">Access</div>
   <a href="/admin/hosts" class="{{ 'on' if active == 'hosts' }}">Hosts</a>
   <a href="/admin/audit" class="{{ 'on' if active == 'audit' }}">Audit log</a>

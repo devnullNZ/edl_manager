@@ -1,4 +1,15 @@
-# EDL Publisher — release 2.3.1
+# EDL Publisher — release 2.6.0
+
+**Version 2.6.0** (extends 2.5.0; nothing was removed): STIX 2.1 IP indicators from TAXII 2.1 collections. See
+*STIX / TAXII sources* and *Release notes 2.6.0*.
+
+**Version 2.5.0** (extends 2.4.0; nothing was removed): DNSBL / RBL providers for IP threat intelligence, with
+health checks and withdrawal protection. New providers are disabled until you enable them. See *DNSBL / RBL
+providers* and *Release notes 2.5.0*.
+
+**Version 2.4.0** (extends 2.3.1): IP threat intelligence aggregation. Downloadable TXT, CSV and
+JSON feeds are collected, de-duplicated and published as IP External Dynamic Lists under `/edl/ip/<list>`. See
+*IP threat intelligence* and *Release notes 2.4.0*.
 
 **Version 2.3.1** adds one optional safety field, `max_removals` (see *Release notes 2.3.1*).
 
@@ -168,6 +179,11 @@ and runs one idempotent data upgrade in a single transaction (see *Upgrading fro
 preserved; only missing settings are seeded. Secrets stored by v1 (encrypted with a key derived
 from `SECRET_KEY`) are still readable and are re-encrypted with `ENCRYPTION_KEY` on first start.
 Back up the database before upgrading anyway.
+
+Release 2.4.0 creates eight `intel_*` tables with their indexes and constraints, and changes no
+existing table. Three columns (`intel_sources.min_prefix_v4`, `min_prefix_v6`,
+`intel_source_runs.indicators_too_broad`) are also listed as additive steps, with a backfill, for databases created
+by an earlier build of this feature.
 
 ## Environment variables
 
@@ -552,7 +568,8 @@ parser is tested against representative replies and mocked HTTP only. Test on yo
 
 ## Encryption key (`ENCRYPTION_KEY`)
 
-Secrets saved in the admin interface (Panorama API key, feed password) are encrypted with a key
+Secrets saved in the admin interface (Panorama API key, feed password, and each threat feed source's URL,
+authentication secret and custom headers) are encrypted with a key
 derived from `ENCRYPTION_KEY` (Fernet, SHA-256 of the value).
 
 - **It must be identical on every start.** Keep it in a Docker secret or your password manager and
@@ -572,7 +589,8 @@ Check status at any time: `docker compose exec app python -m app.keytool status`
 If the key is truly lost the secrets cannot be recovered (by design). Procedure:
 
 1. Set a **new** `ENCRYPTION_KEY` and restart. The app starts; unreadable secrets are flagged.
-2. Re-enter the Panorama API key (Panorama page) and any feed password (EDL page). Entering a value is
+2. Re-enter the Panorama API key (Panorama page), any feed password (EDL page) and the secrets of threat feed
+   sources (Feed sources pages). Entering a value is
    the only action that replaces an unreadable secret; the audit log records the settings change
    (never the value).
 3. Verify with `python -m app.keytool status` and `/healthz`. Take a fresh backup of the new key.
@@ -588,10 +606,12 @@ Rotation keeps existing credentials usable throughout:
    `_FILE` variants). Restart.
 2. On startup every secret readable with the previous key is re-encrypted with the new one.
    Until then secrets stay readable (the previous key is tried automatically).
-3. Verify: `docker compose exec app python -m app.keytool status` shows `current-key` for every secret
-   (if any show `older-key`, run `python -m app.keytool reencrypt`). The admin pages show a notice
-   while `ENCRYPTION_KEY_PREVIOUS` is set.
-4. Remove `ENCRYPTION_KEY_PREVIOUS`, restart, and back up the new key.
+3. Verify: `docker compose exec app python -m app.keytool status` shows `current-key` for every secret,
+   including every `intel source '…'` line, and exits 0. If any show `older-key`, run
+   `python -m app.keytool reencrypt`. It is safe to repeat, prints how many feed source secrets were
+   re-encrypted and how many failed, and leaves a source untouched if any of its values cannot be decrypted.
+   The admin pages show a notice while `ENCRYPTION_KEY_PREVIOUS` is set.
+4. Only when `status` exits 0: remove `ENCRYPTION_KEY_PREVIOUS`, restart, and back up the new key.
 
 Do **not** just replace `ENCRYPTION_KEY`: that makes existing secrets unreadable until the old key is
 supplied as `ENCRYPTION_KEY_PREVIOUS`. (Secrets stored by v1, encrypted from `SECRET_KEY`, are also
@@ -609,13 +629,16 @@ When no eligible entries remain (*EDL > Empty list behaviour*):
 
 | Setting | Feed |
 |---|---|
-| `publish-empty` (default) | HTTP 200 with an empty body. Firewalls empty their list. |
+| `publish-empty` (default) | HTTP 200 with an empty body. **PAN-OS 11.1 does not apply an empty list: firewalls keep the entries they last downloaded** (see *Empty lists* below). |
 | `keep-previous` | The previous non-empty list keeps being served. **This is flagged**: the snapshot is marked "retained" with a note, a warning appears on the Overview and EDL pages, and `GET /v1/admin/edl` reports `retained: true`. It clears automatically when valid entries return. |
 | `return-error` | HTTP 503 ("no valid entries"); PAN-OS keeps the list it already has. |
 
 Publishing disabled also returns 503. The EDL page and `GET /v1/admin/edl` show, per list, the number
 published vs currently eligible, which entries differ, whether the previous list is retained, and
 whether the last rebuild failed.
+
+On PAN-OS, neither an empty feed nor `return-error` removes entries the firewall already holds: see *Empty lists*
+under *IP threat intelligence*.
 
 ## Production authentication recommendations
 
@@ -660,6 +683,592 @@ bounded at 50,000 live sources (least recently active are dropped beyond that), 
 tracked per /64 so one subscriber cannot create unlimited identities. Remaining limits: state is per
 process and lost on restart (run one worker), and it only sees the address uvicorn reports (see
 *Production authentication recommendations*).
+
+## IP threat intelligence
+
+A separate subsystem that collects IP addresses and CIDRs from downloadable HTTP feeds and publishes them as
+Palo Alto External Dynamic Lists of type **IP List**. It has its own tables (`intel_*`), worker, API and admin
+pages; the URL lists, the Panorama worker and the importer are unaffected. New in 2.4.0.
+
+### Quick start
+
+    H='X-API-Key: <API_KEY>'; J='Content-Type: application/json'; B=https://edl.example.net
+    curl -X POST $B/v1/intel/lists -H "$H" -H "$J" -d '{"name":"TI-Malware-v4","category":"Malware","address_family":"ipv4"}'
+    curl -X POST $B/v1/intel/sources -H "$H" -H "$J" -d '{"name":"example","feed_url":"https://feeds.example.net/ips.txt",
+         "feed_format":"txt","list_ids":[1],"max_change_percent":50}'
+    curl $B/edl/ip/TI-Malware-v4
+
+The same can be done under **Threat Intelligence** in `/admin`. IPv4 and IPv6 are always separate lists.
+
+### How a refresh works
+
+fetch → parse → normalise → de-duplicate → threshold checks → stage a new generation → activate it in one
+transaction → rebuild only the affected lists. **Until activation nothing changes**: a network, TLS, parse or
+internal error records a `failed` run, a feed that breaks a threshold records a `rejected` run, and in both
+cases the previous generation stays active and published. HTTP 304 records `not_modified` and keeps the
+generation. A successful download always creates a new generation, even if the content is the same.
+
+A list publishes the **union**: an address is listed while at least one enabled source of that list has it in its
+active generation. Disabling a source removes its contribution and keeps its data; enabling it restores it.
+Deleting a source removes its data and history.
+
+### Source settings
+
+| Setting | Default | Notes |
+|---|---|---|
+| `feed_url` | | HTTPS unless `allow_http`. Stored encrypted; query values are shown as `***` |
+| `feed_format` | | `txt`, `csv`, `json` |
+| `format_config` | `{}` | CSV: `column` (name or 0-based index), `has_header` (true), `delimiter`. JSON: `path` (dot separated, to the array), `field` (inside each object) |
+| `refresh_interval_seconds` | 3600 | minimum 60; random jitter is added |
+| `auth_type` | `none` | `basic` (`auth_username`), `bearer`, `header` (`auth_header_name`); secret in `auth_secret` |
+| `headers` | | custom request headers; secret, only the names are shown |
+| `verify_tls` | true | |
+| `allow_http`, `allow_private` | false | see below |
+| `connect_timeout`, `read_timeout` | 10, 60 | seconds |
+| `max_response_bytes` | 20 MiB | after decompression; up to 200 MiB |
+| `min_indicators`, `max_indicators` | none | unique valid addresses |
+| `max_change_percent` | `null` | **change protection**: (added + removed) ÷ current count. `null` = **disabled** (reported as `change_protection: "disabled"`, "off" in the admin pages). Per source only; there is no global value |
+| `min_prefix_v4`, `min_prefix_v6` | 16, 32 | broadest network accepted, see below. 0 = no limit |
+| `allow_empty` | false | accept a feed with nothing in it (see *Empty lists*). A feed with records that yield no address is rejected either way |
+| `list_ids` | `[]` | destination lists |
+
+Authentication secrets, headers and the URL are encrypted with `ENCRYPTION_KEY` and are never returned, shown or
+logged. A key rotation covers them: see **Key rotation** below. Changing a source's server requires entering them
+again.
+
+### What is accepted as an indicator
+
+Addresses and CIDRs, IPv4 and IPv6, written canonically (`x/32` is stored as `x`). Rejected and counted:
+host names, URLs, ranges (`a-b`), netmask notation, CIDRs with host bits set, and anything overlapping
+special-purpose space (private, loopback, link-local, CGNAT, multicast, documentation, benchmarking, reserved;
+for IPv6 everything outside global unicast `2000::/3`). Overlapping CIDRs are not collapsed.
+
+**Broad networks.** One line such as `20.0.0.0/8` would block 16 million addresses, so each source has a minimum
+prefix length: by default `/16` for IPv4 and `/32` for IPv6, anything shorter being rejected. Single addresses are
+never affected, nothing is rewritten, and rejections are counted per run (`indicators_too_broad`, "Too broad" in
+Processing history). To accept a broader feed, lower the value **on that source** (the change and its value are
+audited); this never admits special-purpose space. Some published block lists contain prefixes shorter than the
+defaults, so check that column after adding a source. The limit is per entry: many adjacent `/16`s are still
+accepted.
+
+### Feed retrieval security
+
+Every address a feed host resolves to is checked, the connection is made to the checked address (TLS still
+verifies the host name), and each redirect is checked again (at most `INTEL_MAX_REDIRECTS`; no HTTPS → HTTP;
+credentials are not sent to another origin). Loopback, link-local and cloud metadata addresses are always
+refused; private addresses need `allow_private` on that source. **Proxy environment variables are ignored**, so
+the server needs a direct route to the feeds.
+
+### The feeds: `GET /edl/ip/<list>`
+
+`text/plain`, one address per line in numeric order, with `ETag`, `Last-Modified` and `304` support. It uses the
+same basic authentication, publishing switch and empty-list behaviour as the URL feeds. `404` unknown list;
+`503` when publishing is disabled, the list is disabled, or nothing has ever been published for it.
+
+**PAN-OS 11.1 capacity** is a firewall-wide total over all external IP lists: 150,000 addresses on PA-3200,
+PA-5200 and PA-7000, 50,000 on other models; a subnet counts once, and entries over the limit are ignored by the
+firewall (the documentation does not say which ones). **This application never truncates a list.** Set
+`INTEL_FIREWALL_IP_CAPACITY` to your model's figure: the Overview and Lists pages warn when a list, or all lists
+together, exceed it, and the API reports `exceeds_firewall_capacity`.
+See [IP address list format](https://docs.paloaltonetworks.com/pan-os/11-1/pan-os-admin/policy/use-an-external-dynamic-list-in-policy/formatting-guidelines-for-an-external-dynamic-list/ip-address-list).
+This has not been tested against a real firewall.
+
+**An empty list does not withdraw anything on the firewall** (see *Empty lists* below). Also note that PAN-OS stops
+enforcing a list when authentication to it fails.
+
+### Empty lists
+
+**Firewall behaviour (PAN-OS 11.1 documentation).** An external dynamic list must contain entries. If a list has
+none, the firewall fails to refresh it **and keeps using what it last retrieved**; to stop using a list, Palo Alto
+says to remove the policy reference rather than leave the list blank
+([External Dynamic List](https://docs.paloaltonetworks.com/pan-os/11-1/pan-os-admin/policy/use-an-external-dynamic-list-in-policy/external-dynamic-list)).
+**So withdrawn addresses can stay blocked (or allowed) on the firewall indefinitely, while this application shows the
+list as empty.** The same applies to the URL lists. This has not been tested on a real firewall.
+
+| What the application serves | When | Firewall keeps old entries? |
+|---|---|---|
+| `200`, empty body | nothing is eligible, behaviour `publish-empty` (default) | yes (documented) |
+| `200`, previous entries | nothing is eligible, behaviour `keep-previous`; the list shows as *retained* | the application keeps publishing them |
+| `503` | behaviour `return-error`, list or publishing disabled, or nothing published yet | expected (the documentation covers an unreachable server, not HTTP error codes) |
+
+**What can empty a list**
+
+- Administrator changes: disabling or deleting its sources, removing them from the list.
+- Pointing the list at a new source **before that source has succeeded once**, while removing the old one. The list is
+  published empty even if the new source's refresh is failing.
+- A **successful** refresh in which all addresses of one family disappear (for example every IPv4 line), or are all
+  refused while another family remains. Empty-feed protection works per source, not per list: set
+  `max_change_percent` or `min_indicators`.
+- A source with `allow_empty` receiving a feed with nothing in it.
+
+**What cannot:** a failed, rejected or not-modified refresh, a failed rebuild, or a restart. The source keeps its
+previous generation and the list its previous snapshot.
+
+**Intentionally empty or failed?** A network, TLS, HTTP or parse error is always a failure. An empty or entirely
+refused feed is rejected. With `allow_empty` on, however, a `200` response with no records (zero bytes, only
+comments, a CSV header, `[]`) **is taken as intentional: the application cannot tell it from a broken upstream**, and
+`min_indicators` and change protection do not apply to it. (CSV or JSON records without an address value are not
+"nothing" and are rejected.) Leave `allow_empty` off unless the provider really publishes empty feeds.
+
+**When a list is empty or retained**
+
+1. See which: the Overview and Lists pages, or `published_empty` / `retained` in `GET /v1/intel/lists`.
+2. Find why in Processing history and the audit log: source changes, or a successful run with many removals.
+3. **Unintended:** re-enable or restore the source, or fix the feed or thresholds and *Fetch now*. Confirm the feed has
+   entries. There is no rollback to an earlier generation or snapshot.
+4. **Intended:** remove the list from the security policy rules that use it and commit on the firewall or Panorama.
+   Then check on the firewall that nothing still references it. Emptying, disabling or `return-error` is not enough.
+5. **Replacing a source:** add the new one to the list, wait for its first successful run, then remove the old one.
+
+### API (`/v1/intel`, header `X-API-Key`)
+
+| Method | Path |
+|---|---|
+| GET, POST | `/v1/intel/sources` |
+| GET, PATCH, DELETE | `/v1/intel/sources/{id}` |
+| POST | `/v1/intel/sources/{id}/fetch` (queues a refresh, 202) |
+| GET | `/v1/intel/sources/{id}/runs`, `/v1/intel/sources/{id}/generations` |
+| GET, POST | `/v1/intel/lists` |
+| GET, PATCH | `/v1/intel/lists/{id}` |
+| GET | `/v1/intel/indicators` (`family`, `list_id`, `source_id`, `q` prefix, `limit`, `offset`) |
+| GET | `/v1/intel/indicators/{address or CIDR}` (all reporting sources and lists) |
+
+A list's name and address family cannot be changed, and lists cannot be deleted (disable them).
+
+### Worker settings (environment only)
+
+| Variable | Default | |
+|---|---|---|
+| `INTEL_ENABLED` | true | run the worker in this process |
+| `INTEL_FETCH_CONCURRENCY` | 5 | sources refreshed at once |
+| `INTEL_POLL_SECONDS` | 10 | how often due sources are looked for |
+| `INTEL_SCHEDULE_JITTER` | 0.1 | fraction of the interval added at random |
+| `INTEL_FETCH_DEADLINE_SECONDS` | 600 | whole-download limit |
+| `INTEL_MAX_REDIRECTS` | 3 | |
+| `INTEL_LEASE_SECONDS` | 120 | how soon a dead worker's source is taken over (renewed while the worker lives) |
+| `INTEL_FIREWALL_IP_CAPACITY` | 50000 | capacity warning threshold; nothing is cut |
+| `INTEL_GENERATION_RETENTION` | 3 | generations kept per source, including the active one |
+| `INTEL_RUN_RETENTION_DAYS` | 30 | run history |
+| `INTEL_SNAPSHOT_RETENTION` | 5 | published versions kept per list |
+
+Sources are coordinated by a lease in the database, so two workers never refresh one source at once. A live
+refresh renews its lease; after a crash or kill the lease expires within `INTEL_LEASE_SECONDS`, the run is recorded
+as failed, its staged data is discarded and the source is refreshed again. The previous data stays published
+throughout. A manual fetch requested while a source is running starts when that run ends.
+
+### Installing and upgrading
+
+Fresh install: follow **Run** above; the tables are created at first start. Upgrade from 2.3.1:
+
+1. Back up the database: `docker compose exec db pg_dump -U edl edl > edl-backup.sql`
+2. Replace the application files, then `docker compose up -d --build`.
+3. `docker compose logs app` shows eight `schema: created table intel_…` lines; `/edl/<name>` is unchanged.
+
+There is nothing to run by hand: schema changes are applied by the startup step in `app/migrations.py` (see
+**Database migrations**), which is safe to repeat. The change is additive (no existing table is altered), so going back to 2.3.1 only leaves the `intel_*` tables unused.
+
+### Not included
+
+STIX/TAXII, commercial APIs, scoring or quorum, manual allow/deny, CIDR collapsing, expiry policies,
+rollback to an earlier generation, alerting. Feeds are reached directly (no proxy support). Addresses no source
+reports any more remain in `intel_indicators` as history and are not purged.
+
+### Tests
+
+    pytest tests                                                     # SQLite, mocked feeds
+    EDL_PG_URL=postgresql://user:pw@host:5432/postgres pytest tests  # also PostgreSQL
+    EDL_PG_URL=... EDL_INTEL_SCALE=1 pytest tests/test_intel_postgres.py -s   # benchmarks, several minutes
+
+## DNSBL / RBL providers
+
+DNSBLs answer questions about one address at a time; they cannot be downloaded. A provider is therefore a source
+that is asked about **the single public addresses your enabled feed sources already report**. The ones it confirms
+become its indicators and join its lists through the same union as feed addresses. CIDRs are never expanded or
+queried, and one DNSBL's results are never candidates for itself or another DNSBL.
+
+A provider's lists normally do **not** contain the candidate feed itself. A list with only providers holds "feed
+addresses that a DNSBL confirms"; in a list that also has the feed, a provider adds provenance but no new address.
+A feed source needs no list to supply candidates.
+
+### Setting one up
+
+1. Check the provider's terms. Many DNSBLs limit volume and **refuse public resolvers**; set
+   `INTEL_DNSBL_RESOLVERS` to your own recursive resolver if needed.
+2. **Threat Intelligence → DNSBL providers → Add** (or `POST /v1/intel/dnsbl`). New providers are **disabled**:
+   an enabled one is sent every candidate address.
+3. Use **Test query** with `127.0.0.2` (should be positive) and `127.0.0.1` (negative), then enable it.
+
+| Setting | Default | |
+|---|---|---|
+| `zone` | | stored encrypted; long key labels are shown as `***` and never logged |
+| `ipv4`, `ipv6` | true, false | |
+| `refresh_interval_seconds` | 3600 | how often a scan starts (plus jitter) |
+| `query_timeout`, `max_concurrency`, `queries_per_second` | 5, 5, 10 | the rate limit is per provider |
+| `positive_codes` | | required: A records meaning "listed" (addresses or CIDRs in `127.0.0.0/8`) |
+| `negative_codes` | none | codes that mean "not listed", if the provider uses them |
+| `nodata_is_negative` | false | treat an empty answer as "not listed" |
+| `query_txt` | false | fetch and store the TXT explanation (it never changes the result) |
+| `positive_ttl`, `negative_ttl`, `error_retry` | 6 h, 24 h, 15 min | how long results are reused |
+| `test_point_v4`, `test_point_v6` | true, false | health check, below |
+| `test_codes` | the positive codes | what the `127.0.0.2` test entry answers |
+| `health_check` | `authoritative` | or `resolver`, below |
+| `max_withdrawal_percent` | 20 | withdrawal protection, below; `null` (blank on the page) is no limit |
+| `list_ids` | | destination lists |
+
+### Results: positive, negative, unknown
+
+| Answer | Result |
+|---|---|
+| A record matching `positive_codes` | **positive**: listed |
+| NXDOMAIN, or a configured negative code | **negative**: this provider's contribution is withdrawn |
+| timeout, SERVFAIL, REFUSED, malformed, `127.255.255.x`, any other code, outside `127.0.0.0/8`, empty answer | **unknown** |
+
+**Unknown is never clean.** An address that was positive stays published, and the failure is retried after
+`error_retry`. Only an explicit negative withdraws.
+
+**Health check.** A dead or mistyped zone answers NXDOMAIN to everything, which looks like "nothing is listed". So
+before a scan, and after every batch:
+
+1. The [RFC 5782](https://www.rfc-editor.org/rfc/rfc5782#section-5) test entries: `127.0.0.2` must answer with a
+   positive code (or one of `test_codes`), and `127.0.0.1` must be NXDOMAIN or a negative code.
+2. With `health_check: authoritative`, the same entries are also asked of the **zone's own name servers**, without
+   recursion, so no cache can answer. This needs outbound DNS (port 53) to those servers. Use `resolver` for a private
+   mirror or where only your resolver may be reached. In that mode a resolver that still caches the test entry can
+   hide a zone which has started answering NXDOMAIN (a lapsed domain).
+3. A random name, never asked before, must be "not listed" through the resolver.
+
+If any fails, the run **fails**, that batch's answers are thrown away and what is published does not change.
+`test_point_v4` and `test_point_v6` are independent; a queried family without one is reported as a warning. Turn a
+test point off only if the provider lacks it. For an IPv6-only provider, set `test_point_v4` off and `test_point_v6`
+on.
+
+Every DNS lookup, TXT and health checks and **Test query** included, takes a slot of `queries_per_second`. A lookup
+that the DNS library retries against a second server still counts once.
+
+### Withdrawal protection
+
+A provider can be wrong while passing its health check. Before a finished scan is applied, the addresses it would
+remove from the provider's **currently published** set are counted, whether they now answer "not listed" or have left
+the feeds. If they are more than `max_withdrawal_percent` of that set, the run is **rejected**. The default for a new
+provider is **20%**; it is a setting of each provider (there is no global one), and `null`, or a blank field on the
+page, turns the protection off for that provider.
+
+While a scan is rejected:
+
+- the previous addresses stay published, and **new listings found by that scan are held back too**;
+- every later scan is compared with the same published set, so cached "not listed" answers are caught again;
+- each rejected run keeps its counts and a SHA-256 of its withdrawal set; the latest also keeps the addresses;
+- the cache is left as it is.
+
+**Reviewing and accepting.** The provider's page shows the pending run, with a link to the addresses and why each
+would go, and an **Accept** button. By API: `GET /{id}/runs/{run_id}/withdrawals`, then
+`POST /{id}/runs/{run_id}/accept`.
+
+**Exactly what an acceptance covers:**
+
+- the latest rejected scan only, and exactly its set of addresses;
+- it queues a run that sends **no DNS queries**: it applies the cached answers, and only if that withdraws precisely
+  the reviewed set. If the set is now different (for example a feed changed), the acceptance is discarded, nothing
+  changes, and a normal scan follows for you to review. Negative answers that arrive later are never included;
+- it is void if any provider setting other than name or description changes, including disabling it, or if the
+  provider's published generation changes;
+- it can be given once. A failed or interrupted apply run keeps it and tries again;
+- it applies the answers as reviewed, even if they have since expired or the provider is now unreachable. The next
+  normal scan asks again.
+
+Acceptances are audited **even when audit logging is switched off**: administrator, time, provider, run, counts, hash
+and every address (over as many `intel.dnsbl.accept_withdrawal_set` entries as needed), subject to the audit
+retention period.
+
+**Who is recorded.** Each entry holds the time, actor, client IP address, provider name, action and detail, under the
+`admin` audit kind. Neither actor value proves which person acted:
+
+| Route | Actor | What it identifies |
+|---|---|---|
+| API | `api-key` | the single shared `API_KEY` credential, **not an individual** |
+| Admin page | `admin:<ADMIN_USERNAME>` | the single configured admin account, shared by whoever has its password |
+
+No name or identity sent with a request (header, body or query) is recorded, because none can be verified. The IP
+address is the connecting address as the application sees it: behind a reverse proxy that is the proxy, unless it is
+listed in uvicorn's `FORWARDED_ALLOW_IPS`. To attribute an acceptance to a person, keep the reverse proxy's access
+log and match the time and request path, or restrict who holds the credentials.
+
+**Cached answers.** A wrong "not listed" stays cached for `negative_ttl` (24 h), so a held provider may stay held for
+that long after it recovers. Changing that setting asks everything again.
+
+**Limits of the protection.**
+
+- It applies to each scan, not over time: a provider that drops a little less than the limit on every scan **is not
+  stopped**.
+- Small providers are sensitive: with 4 listings one removal is 25% and is held; with 1, any removal is. Set a higher
+  limit, or none, if that is normal for the provider.
+- A provider's first scan has nothing to compare with.
+- Disabling or deleting a provider removes its addresses at once; that is your action and is not limited.
+
+### Disabling, deleting and feed changes
+
+| Action | Effect on the provider's addresses |
+|---|---|
+| Disable the provider | removed from its lists at once; data kept; enabling restores them |
+| Delete the provider | removed at once, with its configuration, cache and run history |
+| An address leaves every feed, or a feed is disabled or deleted | removed at the provider's next successful scan, subject to the limit |
+| A feed refresh fails or is rejected | none: the feed keeps its previous addresses |
+
+The feed's own contribution follows the feed's rules immediately; only the DNSBL's contribution waits for a scan.
+
+### Scans and publication
+
+A scan asks only about addresses with no current cached result: new, expired, returned, or all of them after a
+change to the zone, codes, TTLs, TXT option or families. Answers are saved batch by batch, but the provider's
+contribution changes **only when the whole scan has finished**. An interrupted scan (restart, stop, lease lost,
+provider unhealthy) publishes nothing new and the next one continues from the cache.
+
+A scan takes at least *candidates ÷ queries per second*: 100,000 addresses at 10/s is nearly three hours. New
+positives appear when it ends.
+
+**When an address leaves every feed**, the provider's contribution for it ends at its next successful scan, because
+it can no longer be re-checked; this counts towards the withdrawal limit, and also happens when you disable or delete
+the feed source. A failed feed refresh keeps the feed's addresses and so has no such effect. While a provider is
+failing or a scan is held, nothing of its contribution is removed. The cached answer of an address that is no longer a
+candidate is deleted only after a successful scan, once it has been away for `INTEL_DNSBL_CACHE_RETENTION_DAYS`; if it
+returns before that, its last positive applies at the next successful scan while it is asked again.
+
+**Disabling** a provider stops its contribution and keeps its data; enabling restores it. A disabled provider is
+never scanned (a running scan stops after its current batch); only **Test query** still contacts it. Lists that empty out are
+subject to the firewall behaviour described under *Empty lists*.
+
+### API
+
+All under `/v1/intel/dnsbl` with `X-API-Key`: `GET`, `POST`; `GET`, `PATCH`, `DELETE /{id}`;
+`POST /{id}/enable | disable | refresh | test` (`{"address": "..."}`);
+`GET /{id}/runs | cache | health`; `GET /{id}/runs/{run_id}/withdrawals`; `POST /{id}/runs/{run_id}/accept`. The `/v1/intel/sources` endpoints remain for feed sources only.
+
+### Settings (environment only)
+
+| Variable | Default | |
+|---|---|---|
+| `INTEL_DNSBL_CONCURRENCY` | 2 | providers scanned at once, separate from feed refreshes |
+| `INTEL_DNSBL_BATCH_SIZE` | 500 | queries between health checks and saves |
+| `INTEL_DNSBL_MAX_CANDIDATES` | 200000 | above this a scan is rejected and nothing changes |
+| `INTEL_DNSBL_MAX_SCAN_SECONDS` | 86400 | a longer scan stops and continues next time |
+| `INTEL_DNSBL_CACHE_RETENTION_DAYS` | 7 | for addresses that are no longer candidates |
+| `INTEL_DNSBL_RESOLVERS` | system | comma separated resolver IPs |
+
+`INTEL_ENABLED=false` stops feeds and scans alike.
+
+### Network requirements
+
+The server needs DNS to its resolver and, for the default `health_check: authoritative`, outbound **UDP port 53 to the
+name servers of each DNSBL zone** (IPv4 or IPv6 as published). Without it every scan of that provider fails and nothing
+changes; open the port or use `health_check: resolver`, accepting the limitation described under *Health check*.
+
+### Upgrading from 2.4.0
+
+1. Back up the database: `docker compose exec db pg_dump -U edl edl > edl-backup.sql`
+2. Replace the application files, then `docker compose up -d --build` (one new dependency, `dnspython`).
+3. The log shows `schema: created table intel_dnsbl_providers` and `intel_dnsbl_results`, and thirteen nullable
+   columns added to `intel_source_runs`. No existing data is changed. There are no new required variables.
+
+**Rolling back to 2.4.0.** Delete every DNSBL provider first (its addresses leave the lists), then restore 2.4.0; the
+new tables and columns are unused. 2.4.0 does not know what a provider is: any left behind appear as feed sources that
+fail to refresh, while the addresses they last published **stay in the lists**.
+
+## STIX / TAXII sources
+
+A TAXII source reads one **TAXII 2.1** collection of **STIX 2.1** objects and contributes the IP addresses of its
+currently valid `indicator` objects. It is an ordinary source: it has its own generations and provenance, and its
+addresses join the same IP lists as feed and DNSBL sources. STIX 1.x is not supported, and nothing is served over TAXII.
+
+### Setting one up
+
+1. **Admin → TAXII sources → Add**. Enter a name, the server's discovery URL and its authentication. Save it disabled.
+2. **Test connection**, then **Discover collections**. Copy the API Root URL and collection id into the source.
+3. **Test retrieval** shows how one small page would be read. Nothing is stored.
+4. Choose destination lists and enable the source.
+
+### What is published
+
+| Pattern | |
+|---|---|
+| `[ipv4-addr:value = '93.184.216.34']` (or a CIDR) | published |
+| `[ipv6-addr:value = '2606:4700::/32']` (or one address) | published |
+| Several of these joined by `OR` | only with **STIX patterns: also OR** |
+| `AND`, `FOLLOWEDBY`, `WITHIN`, `!=`, `ISSUBSET`, `NOT`, ... | unsupported |
+| Domain, URL, file, email and other objects | unsupported |
+
+A pattern is accepted whole or not at all. Addresses pass the same checks as feed lines: private, documentation and
+special-purpose ranges are refused, and so are prefixes broader than the source's minimum (/16, IPv6 /32 by default).
+Object types other than `indicator` are counted and ignored.
+
+An indicator is published only while all of these hold: it is not revoked, `valid_from` has passed, and
+`valid_until` is absent or in the future.
+
+| Field | Handling (times must be RFC 3339 in UTC, ending `Z`) |
+|---|---|
+| `id` missing or malformed | counted as invalid; cannot be tracked |
+| `modified` or `valid_from` missing or unreadable | invalid, not published |
+| `valid_until` absent | no expiry |
+| `valid_until` unreadable, or not after `valid_from` | invalid, not published |
+| `spec_version` other than `2.1`, `pattern_type` other than `stix` | unsupported |
+
+`confidence`, `labels`, `name`, `created` and external references are kept for diagnosis
+(`/v1/intel/indicators/<address>`, `/v1/intel/taxii/<id>/objects`). Confidence does not affect publication.
+
+**Versions.** The newest `modified` of each object wins, and an older version never replaces a newer one. A newer
+version that cannot be read withdraws the older one's addresses. The **same** version is judged again only when the
+source's *STIX patterns*, minimum prefix or *maximum addresses per object* has changed, so a server cannot withdraw an
+address by re-sending a version in an unreadable form. Revocation is final: no later or replayed version brings a revoked
+object back. Objects are kept after they expire or are revoked, so an old page replayed by a server changes nothing.
+Times are held between 1900 and 9000 (a `valid_until` of year 9999 means, in effect, no expiry); an object whose
+`modified` is outside that range is invalid.
+
+### Expiry
+
+`valid_until` and `valid_from` are applied by the worker from stored objects, without contacting the server, also for
+disabled sources and while the server is down. Times are compared in UTC with the server's clock: keep it synchronised.
+A change takes effect up to about a minute (plus `INTEL_POLL_SECONDS`) after the stated time. It appears in the
+history as a run of mode `expiry`. With `INTEL_ENABLED=false` nothing is retrieved, expired or published.
+
+### Synchronisation
+
+- Retrieval is **incremental** (`added_after`, from the server's `X-TAXII-Date-Added-Last` header, re-reading
+  `INTEL_TAXII_OVERLAP_SECONDS` before it). Without a plausible value of that header every retrieval is full. A value
+  before 1970 or more than a day ahead of this clock is ignored; one slightly ahead is held at the present.
+- A **full** retrieval happens first, then every *Full resynchronisation every* hours (24 by default), on request, and
+  after the server, API Root, collection, pattern handling, minimum prefix or per-object limit changes.
+- **TAXII has no deletions.** An object removed from a collection without being revoked stays published until the next
+  full retrieval.
+- Every page must be reached through the server's `next`. If it says there is more and gives no usable `next`, the
+  retrieval fails: asking again by date could silently skip objects that share a date.
+- Objects, generation and position are committed **together** after every page has arrived. A failed, interrupted,
+  oversized or held retrieval changes nothing. Nothing is ever cut short.
+- A periodic full retrieval that fails or is held does not stop the source: incremental retrieval carries on, and the
+  full one is tried again after an hour.
+
+### Limits
+
+| Per source | Default | |
+|---|---|---|
+| Maximum objects | 200,000 | objects in one retrieval |
+| Maximum addresses per object | 100 | an `OR` pattern naming more is unsupported; parsing stops at the limit |
+| Maximum addresses per retrieval | 500,000 | also the most the source may publish |
+| Maximum response size | 20 MiB | each page |
+| Maximum size of a whole retrieval | 256 MiB | all responses together, after decompression |
+| Maximum indicators | none | published addresses |
+
+`INTEL_TAXII_MAX_RETRIEVAL_SECONDS` limits the whole retrieval, all pages together: a request still waiting when it
+runs out is abandoned. Reaching a limit fails the retrieval; raise the limit to continue.
+
+### Withdrawal protection
+
+A retrieval that would withdraw more than **20%** of what a source publishes is held (*Withdrawal limit (%)*; empty
+switches it off). It counts published addresses that would go because of revocation, a new `valid_until` that is past or
+less than 24 hours away, a later `valid_from`, an unreadable or unsupported newer version, the address checks, or an
+object missing from a full retrieval. It does **not** count expiry that an accepted version had already announced: that
+happens on time, also while something is held.
+
+While held, the source's run is `rejected`, everything it published stays, and **nothing else from that retrieval is
+applied**, additions and revocations included. After an incremental retrieval is held, later ones start from the same
+position and are held too until the withdrawal is accepted (or stops being large).
+
+To review: **Admin → TAXII sources → the source**, or `GET /v1/intel/taxii/{id}/health` (`pending_withdrawal`) and
+`GET /{id}/runs/{run_id}/withdrawals`. **Accept** (`POST /{id}/runs/{run_id}/accept`) applies exactly the retrieval that
+was reviewed, from a stored copy, with no request to the server. The acceptance is bound to the source, that run, the
+published generation, the settings, the retrieval position, the stored objects and the set of addresses (SHA-256); the
+addresses, their number and the actor are written to the audit log, even with general audit logging off.
+
+**Stale reviews.** A held retrieval becomes stale, and can no longer be accepted or applied, after any of: a settings or
+credential change; a full resynchronisation request; a synchronisation that stores anything new, moves the retrieval
+position or changes what is published (one that finds nothing new does not count); a later retrieval with changes that
+a hard limit refused; validity times that change what is published, whether or not the worker has applied them yet; or a
+newer, different held retrieval. A repeat of the same retrieval keeps its run number while the review is still current.
+Stale reviews show as `stale_review` (with the reason) in the health and source API, as `stale` with the address list,
+and on the admin pages. Accepting one returns `409`; that refusal, and an acceptance that became stale before it was
+applied, are audited as `intel.taxii.accept_stale`. Retrieve again (**Full resync** for a full retrieval, **Sync now**
+otherwise) and review the new result. A source with frequent expiries or a busy collection may need reviewing promptly.
+A held **full** retrieval stays reported (`held_full_resync`) until a full one succeeds, or a newer held retrieval
+replaces it (only the latest is kept).
+
+**Limitations of a review.**
+
+- Acceptance does not contact the server, so a revocation that no synchronisation has retrieved yet is not seen. A
+  review that stays current has no maximum age; check its time before accepting.
+- If an accepted review becomes stale before the worker applies it, the next run retrieves again. That result is judged
+  like any other: within the limits it is applied without a review. The accept request has already answered `202`, so
+  look at the health or the audit log to see that the reviewed copy was not used.
+- Going stale is audited only when it refuses or withdraws an acceptance.
+
+**Other protections** are reviewed and accepted the same way. On full retrievals: a result that would empty the source
+through objects that disappeared (unless *Accept an empty collection*), *minimum indicators* and *change protection*.
+*Maximum indicators* and *maximum addresses* are hard limits and cannot be accepted. A DNSBL provider's own withdrawal
+protection can hold back its share of a large TAXII withdrawal.
+
+### Security
+
+Retrieval uses the feed fetcher: the same address checks on every request and redirect, TLS verification by default,
+size and time limits, and no proxy. Credentials are encrypted, never returned or logged, sent only to the origin of
+the configured request. If the API Root moves to another server (another scheme, host or port), every stored secret must be entered again or
+removed (`"auth_type": "none"`, `"headers": {}`). The same applies when the discovery URL moves, and new secrets are then
+refused while the API Root still points at another server. Discovery sends nothing to an API Root on a server
+you have not configured. URLs may not contain a query or user name; use the authentication settings.
+
+### API (`/v1/intel/taxii`, header `X-API-Key`)
+
+`GET` and `POST /`; `GET`, `PATCH`, `DELETE /{id}`; `POST /{id}/enable|disable|test|discover|test-retrieval|sync|resync`;
+`GET /{id}/runs|objects|health`; `GET /{id}/runs/{run_id}/withdrawals`; `POST /{id}/runs/{run_id}/accept`.
+
+### Settings (environment only)
+
+| Variable | Default | |
+|---|---|---|
+| `INTEL_TAXII_CONCURRENCY` | 2 | collections synchronised at once |
+| `INTEL_TAXII_MAX_RETRIEVAL_SECONDS` | 3600 | longest retrieval |
+| `INTEL_TAXII_OVERLAP_SECONDS` | 300 | re-read before the last position |
+| `INTEL_TAXII_TOMBSTONE_DAYS` | 90 | keep objects a full retrieval stopped returning (revoked ones are kept) |
+
+### Upgrading from 2.5.0
+
+Replace the application files and `docker compose up -d --build`. No new dependency or required variable. The log
+shows four `intel_taxii_*` tables created and the column `intel_source_runs.taxii_stats` added.
+
+**Rolling back to 2.5.0.** Delete every TAXII source first (its addresses leave the lists). Any left behind appear to
+2.5.0 as feed sources that fail to refresh, while their last published addresses **stay in the lists**, past
+`valid_until` included.
+
+## Release notes 2.6.0
+
+- **New:** TAXII 2.1 / STIX 2.1 sources: admin pages, `/v1/intel/taxii`, incremental and full synchronisation,
+  revocation and expiry, per-source withdrawal protection with audited approval (a review that has gone stale is refused), and retrieval limits.
+- **Changed:** `/v1/intel/indicators` adds STIX objects to provenance; run records gain `taxii_stats`.
+  `/v1/intel/sources` still handles feed sources only.
+- **Schema:** four new tables; one nullable column on `intel_source_runs`.
+- **Dependencies:** none new.
+- **Unchanged:** feed and DNSBL sources, URL lists and their APIs, Panorama classification and importer 2.1.1.
+
+## Release notes 2.5.0
+
+- **New:** DNSBL / RBL providers: admin pages, `/v1/intel/dnsbl`, per-provider rate limits and caching, health checks
+  (test entries, the zone's own servers, a random name) and withdrawal protection with audited acceptance.
+- **Changed:** `/v1/intel/indicators` adds DNSBL details to provenance; run records gain DNSBL fields. The
+  `/v1/intel/sources` endpoints still handle feed sources only.
+- **Schema:** two new tables; thirteen nullable columns on `intel_source_runs`.
+- **Dependency:** `dnspython`.
+- **Settings:** optional `INTEL_DNSBL_*` environment variables.
+- **Unchanged:** feed sources, URL lists and their APIs, Panorama classification and importer 2.1.1.
+
+## Release notes 2.4.0
+
+- **New:** the *IP threat intelligence* subsystem: HTTP feed sources (TXT, CSV, JSON), source generations with
+  provenance, union aggregation into IPv4 and IPv6 lists, `GET /edl/ip/<list>`, the `/v1/intel` API and the
+  **Threat Intelligence** admin pages. See *IP threat intelligence* for its settings, safeguards and limits.
+- **Changed:** `python -m app.keytool status | reencrypt`, the startup re-encryption and the admin warnings also
+  cover feed source secrets.
+- **Changed:** the URL list settings and EDL page now warn that PAN-OS keeps its old entries when a list is empty
+  (warning text only; publication is unchanged).
+- **Schema:** eight new `intel_*` tables, created at startup; no existing table is altered.
+- **Settings:** optional `INTEL_*` environment variables. No new required variables and no dependency changes.
+- **Unchanged:** URL lists, their feeds and APIs, Panorama classification and importer 2.1.1.
+- **Upgrade and roll back:** see *Installing and upgrading* under *IP threat intelligence*.
 
 ## Release notes 2.3.1
 
@@ -793,7 +1402,8 @@ vary by PAN-OS version; the connection test uses `show system info`. Verify both
 - A sync request is synchronous: live classification per request is bounded by `sync_classification_budget`; large first imports and reclassifications finish through background processing (a 100,000-entry backlog needs roughly `entries / batch size x (batch time + delay)`, dominated by Panorama latency at 5 concurrent requests).
 - Staged chunks of an open session are kept for `sync_session_ttl_minutes`; very many abandoned sessions of huge size consume database space until they expire.
 - `last_seen_at` on an ownership row is not touched by identical syncs (to keep them write-free); use the source-level last sync.
-- Verified on SQLite and on PostgreSQL 16 in development; **not verified**: a Docker image build, Docker Compose runtime, or a real Panorama.
+- Verified on SQLite and PostgreSQL 16, with a Docker image build and Compose runtime (mock Panorama); **not verified**:
+  a real Panorama, firewall or TAXII server.
 - Environment variables above 5 for concurrency are clamped, not rejected, on first start.
 - Rate-limit and login-failure state is per process and lost on restart.
 

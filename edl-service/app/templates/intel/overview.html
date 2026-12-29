@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Threat Intelligence{% endblock %}
+{% block content %}
+<h1>Threat Intelligence</h1>
+<p class="muted">IP indicators collected from downloadable feeds, published as IP lists under <code>/edl/ip/&lt;list&gt;</code>.</p>
+{% include "intel/capacity.html" %}
+<div class="card">
+  <dl class="kv">
+    <dt>Unique IPv4 indicators</dt><dd>{{ stats.unique_ipv4 }}</dd>
+    <dt>Unique IPv6 indicators</dt><dd>{{ stats.unique_ipv6 }}</dd>
+    <dt>Configured sources</dt><dd>{{ stats.sources }}</dd>
+    <dt>Enabled sources</dt><dd>{{ stats.enabled_sources }}</dd>
+    <dt>Sources whose last run failed or was rejected</dt><dd>{% if stats.failing_sources %}<span class="tag err">{{ stats.failing_sources }}</span>{% else %}0{% endif %}</dd>
+    <dt>Published intelligence lists</dt><dd>{{ stats.published_lists }} of {{ stats.lists }}</dd>
+    <dt>Worker last pass</dt><dd>{{ engine.last_pass | localtime('%Y-%m-%d %H:%M:%S') }}{% if engine.last_error %} <span class="tag err">{{ engine.last_error }}</span>{% endif %}</dd>
+  </dl>
+</div>
+<h2>Last successful refreshes</h2>
+<div class="card"><table><thead><tr><th>Source</th><th>Time</th></tr></thead><tbody>
+  {% for name, when in stats.recent_successes %}<tr><td>{{ name }}</td><td>{{ when | localtime }}</td></tr>
+  {% else %}<tr><td colspan="2" class="muted">None yet.</td></tr>{% endfor %}
+</tbody></table></div>
+<h2>Recent source failures</h2>
+<div class="card"><table><thead><tr><th>Source</th><th>Time</th><th>Status</th><th>Error</th></tr></thead><tbody>
+  {% for run, name in stats.recent_failures %}<tr><td>{{ name }}</td><td>{{ run.started_at | localtime }}</td><td><span class="tag err">{{ run.status }}</span></td><td>{{ run.error_message }}</td></tr>
+  {% else %}<tr><td colspan="4" class="muted">None.</td></tr>{% endfor %}
+</tbody></table></div>
+{% endblock %}

@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Processing history{% endblock %}
+{% block content %}
+<h1>Processing history</h1>
+<div class="card"><table>
+  <thead><tr><th>Source</th><th>Run time</th><th>Status</th><th>HTTP</th><th>Received</th><th>Valid</th><th>Invalid</th><th>Too broad</th><th>Dupes</th><th>Added</th><th>Removed</th><th>Error</th></tr></thead>
+  <tbody>
+  {% for r, name in rows %}<tr>
+    <td>{{ name }}</td><td>{{ r.started_at | localtime('%Y-%m-%d %H:%M:%S') }}</td>
+    <td><span class="tag {{ 'err' if r.status in ('failed', 'rejected') else ('warn' if r.status == 'running') }}">{{ r.status }}</span></td>
+    <td>{{ r.http_status or '' }}</td><td>{{ r.indicators_received }}</td><td>{{ r.indicators_valid }}</td><td>{{ r.indicators_invalid }}</td><td>{% if r.indicators_too_broad %}<span class="tag warn">{{ r.indicators_too_broad }}</span>{% else %}0{% endif %}</td>
+    <td>{{ r.indicators_duplicate }}</td><td>{{ r.indicators_added }}</td><td>{{ r.indicators_removed }}</td><td>{{ r.error_message or '' }}</td>
+  </tr>
+  {% else %}<tr><td colspan="12" class="muted">Nothing recorded yet.</td></tr>{% endfor %}
+  </tbody>
+</table></div>
+<div class="bar">
+  {% if page > 1 %}<a class="btn" href="/admin/intel/history?page={{ page - 1 }}{% if source %}&source={{ source }}{% endif %}">Newer</a>{% endif %}
+  <span class="muted">Page {{ page }} of {{ pages }}</span>
+  {% if page < pages %}<a class="btn" href="/admin/intel/history?page={{ page + 1 }}{% if source %}&source={{ source }}{% endif %}">Older</a>{% endif %}
+</div>
+{% endblock %}

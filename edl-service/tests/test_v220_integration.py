@@ -17,10 +17,10 @@ def lines(client, name="default"):
 
 
 def test_version_is_2_3_0_everywhere(client):
-    assert __version__ == "2.3.1"
-    assert client.get("/healthz").json()["version"] == "2.3.1"
+    assert __version__ == "2.6.0"
+    assert client.get("/healthz").json()["version"] == "2.6.0"
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "2.3.1"
+    assert spec["info"]["version"] == "2.6.0"
     assert "/v1/lists/{name}/sync" in spec["paths"] and "post" in spec["paths"]["/v1/lists/{name}/sync"]
     for path in ("/v1/lists/{name}/sync/sessions", "/v1/lists/{name}/sync/sessions/{session_id}",
                  "/v1/lists/{name}/sync/sessions/{session_id}/chunks/{index}",

@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}TAXII sources{% endblock %}
+{% block content %}
+<h1>TAXII sources</h1>
+<p class="muted">STIX 2.1 IP indicators from TAXII 2.1 collections. Domains, URLs, hashes and compound patterns are not published.</p>
+<p><a class="btn" href="/admin/intel/taxii/new">Add TAXII source</a></p>
+<div class="card"><table>
+  <thead><tr><th>Source</th><th>Server and collection</th><th>Indicators</th><th>Objects</th><th>Health</th><th></th></tr></thead>
+  <tbody>
+  {% for s in sources %}{% set run = s.health.last_run or {} %}<tr>
+    <td><a href="/admin/intel/taxii/{{ s.id }}">{{ s.name }}</a><br>{% if s.enabled %}<span class="tag">enabled</span>{% else %}<span class="tag muted">disabled</span>{% endif %}
+      <div class="muted">Authentication: {{ s.authentication }}</div></td>
+    <td><code>{{ s.feed_url }}</code><div class="muted">{{ s.collection_id or 'no collection chosen' }}</div></td>
+    <td>{{ s.indicator_count if s.indicator_count is not none else '–' }}</td>
+    <td>{{ s.objects.active }} active
+      <div class="muted">{{ s.objects.expired }} expired · {{ s.objects.revoked }} revoked · {{ s.objects.unsupported + s.objects.invalid }} rejected</div>
+      {% if run %}<div class="muted">Last run: {{ run.retrieved or 0 }} retrieved, {{ run.processed or 0 }} processed</div>{% endif %}</td>
+    <td><span class="tag {{ 'err' if s.health.status in ('unavailable', 'rejected') else 'muted' if s.health.status in ('disabled', 'never run') }}">{{ s.health.status }}</span>
+      {% if s.health.stale_review %}<a class="tag warn" href="/admin/intel/taxii/{{ s.id }}">stale review</a>
+      {% elif s.health.pending_withdrawal or s.health.held_full_resync %}<a class="tag warn" href="/admin/intel/taxii/{{ s.id }}">held for review</a>{% endif %}
+      {% if s.running %}<span class="tag warn">running</span>{% elif s.fetch_requested %}<span class="tag warn">queued</span>{% endif %}
+      <div class="muted">Last sync: {{ s.health.last_successful_sync | localtime }}</div>
+      {% if s.last_error %}<div class="muted">{{ s.last_error }}</div>{% endif %}
+      <a href="/admin/intel/history?source={{ s.id }}">history</a></td>
+    <td><div class="actions">
+      {% for action, label in [('sync', 'Sync now'), ('resync', 'Full resync'), ('toggle', 'Disable' if s.enabled else 'Enable')] %}
+      <form method="post" action="/admin/intel/taxii/{{ s.id }}/{{ action }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>{{ label }}</button></form>{% endfor %}
+    </div>
+    <details><summary>Delete</summary><form method="post" action="/admin/intel/taxii/{{ s.id }}/delete">
+      <span class="muted">Removes its indicators from every list, and its history.</span>
+      <input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Delete {{ s.name }}</button></form></details></td>
+  </tr>
+  {% else %}<tr><td colspan="6" class="muted">No TAXII sources yet.</td></tr>{% endfor %}
+  </tbody>
+</table></div>
+{% endblock %}

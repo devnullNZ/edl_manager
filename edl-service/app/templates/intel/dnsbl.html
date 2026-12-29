@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}DNSBL providers{% endblock %}
+{% block content %}
+<h1>DNSBL providers</h1>
+<p class="muted">Each provider is asked about the single public addresses that enabled feed sources currently report. Addresses it lists are added to its own lists. A timeout or error never removes anything. CIDRs are not queried.</p>
+<p><a class="btn" href="/admin/intel/dnsbl/new">Add provider</a></p>
+<div class="card"><table>
+  <thead><tr><th>Provider</th><th>Status</th><th>Lists</th><th>Last refresh</th><th>Last run</th><th>Cache</th><th></th></tr></thead>
+  <tbody>
+  {% for p in providers %}{% set h = p.health %}<tr>
+    <td><a href="/admin/intel/dnsbl/{{ p.id }}">{{ p.name }}</a><div class="muted"><code>{{ p.zone }}</code></div></td>
+    <td><span class="tag {{ 'err' if h.status in ('unavailable', 'rejected') else ('warn' if h.status == 'degraded' else ('muted' if h.status == 'disabled')) }}">{{ h.status }}</span>
+      {% if p.running %}<span class="tag warn">scanning</span>{% elif p.refresh_requested %}<span class="tag warn">queued</span>{% endif %}
+      {% if h.pending_withdrawal %}<div><a href="/admin/intel/dnsbl/{{ p.id }}">{{ 'withdrawal accepted' if h.pending_withdrawal.accepted else 'withdrawal needs review' }}</a></div>{% endif %}
+      {% for w in h.warnings %}<div class="tag warn">{{ w }}</div>{% endfor %}
+      {% if h.last_error %}<div class="muted">{{ h.last_error }}</div>{% endif %}</td>
+    <td>{% for l in p.lists %}{{ l.name }}<br>{% else %}<span class="tag warn">none</span>{% endfor %}</td>
+    <td>{{ h.last_refresh | localtime }}<div class="muted">last answered query: {{ h.last_successful_query | localtime }}</div></td>
+    <td>{% if h.last_run %}{{ h.last_run.candidates }} candidates, {{ h.last_run.queried }} queried<br>{{ h.last_run.positive }} positive, {{ h.last_run.negative }} negative, {{ h.last_run.unknown }} unknown{% else %}–{% endif %}</td>
+    <td>{{ p.cache.entries }} entries<div class="muted">{{ p.cache.with_errors }} with errors, {{ p.cache.expired }} expired</div>
+      <a href="/admin/intel/history?source={{ p.id }}">history</a></td>
+    <td><div class="actions">
+      <form method="post" action="/admin/intel/dnsbl/{{ p.id }}/refresh"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>Scan now</button></form>
+      <form method="post" action="/admin/intel/dnsbl/{{ p.id }}/toggle"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>{{ 'Disable' if p.enabled else 'Enable' }}</button></form>
+    </div>
+    <details><summary>Delete</summary><form method="post" action="/admin/intel/dnsbl/{{ p.id }}/delete">
+      <span class="muted">Removes its contribution, cache and history.</span>
+      <input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Delete {{ p.name }}</button></form></details></td>
+  </tr>
+  {% else %}<tr><td colspan="7" class="muted">No DNSBL providers yet.</td></tr>{% endfor %}
+  </tbody>
+</table></div>
+{% endblock %}
