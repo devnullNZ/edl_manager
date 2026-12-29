@@ -12,7 +12,8 @@ from ..config import get_bootstrap
 from ..db import utcnow
 from .generations import affected_lists, mark_dirty
 from .models import (IntelDnsblProvider, IntelDnsblResult, IntelList, IntelListSource, IntelSource,
-                     IntelSourceGeneration, IntelSourceIndicator, IntelSourceRun, IntelSnapshot, aware)
+                     IntelSourceGeneration, IntelSourceIndicator, IntelSourceRun, IntelSnapshot, IntelTaxiiObject,
+                     IntelTaxiiPending, IntelTaxiiSource, IntelTaxiiValue, aware)
 from .publication import latest_snapshot
 from .schemas import ListIn, ListPatch, SourceIn, messages
 
@@ -115,8 +116,9 @@ def _apply(src: IntelSource, body: SourceIn) -> None:
         src.headers = settings_store.encrypt(json.dumps(body.headers)) if body.headers else ""
 
 
-def create_source(db: Session, data: dict) -> IntelSource:
-    body = _validate(SourceIn, data)
+def create_source(db: Session, data: dict, *, model=SourceIn, extra=None) -> IntelSource:
+    """``extra`` is a per-type settings row, saved with the source."""
+    body = _validate(model, data)
     if body.auth_type != "none" and not body.auth_secret:
         raise ServiceError(422, "auth_secret: required for this authentication type")
     list_ids = _check_ids(db, IntelList, body.list_ids, "list")
@@ -128,13 +130,16 @@ def create_source(db: Session, data: dict) -> IntelSource:
     except IntegrityError:
         db.rollback()
         raise ServiceError(409, "that name is already in use") from None
+    if extra is not None:
+        extra.source_id = src.id
+        db.add(extra)
     db.add_all(IntelListSource(list_id=i, source_id=src.id) for i in list_ids)
     mark_dirty(db, list_ids)
     _commit(db)
     return src
 
 
-def update_source(db: Session, src: IntelSource, data: dict) -> list[str]:
+def update_source(db: Session, src: IntelSource, data: dict, *, model=SourceIn) -> list[str]:
     """Partial update. Returns the names of the fields that changed."""
     current = {k: getattr(src, k) for k in _PLAIN}
     old_url = plaintext(src.feed_url)
@@ -145,7 +150,7 @@ def update_source(db: Session, src: IntelSource, data: dict) -> list[str]:
         del data["feed_url"]          # the masked form came back unchanged
     if data.get("auth_secret") == "":
         del data["auth_secret"]
-    body = _validate(SourceIn, {**current, **data})
+    body = _validate(model, {**current, **data})
     moved = _origin(body.feed_url) != _origin(old_url)
     if body.auth_type != "none" and not body.auth_secret:
         if not src.auth_secret or body.auth_type != src.auth_type or moved:
@@ -188,7 +193,8 @@ def delete_source(db: Session, src: IntelSource) -> None:
         raise ServiceError(409, "the source is being refreshed; try again when the run has finished")
     mark_dirty(db, affected_lists(db, src.id))
     db.execute(update(IntelSource).where(IntelSource.id == src.id).values(active_generation_id=None))
-    for model in (IntelDnsblResult, IntelDnsblProvider, IntelSourceIndicator, IntelSourceGeneration,
+    for model in (IntelTaxiiPending, IntelTaxiiValue, IntelTaxiiObject, IntelTaxiiSource, IntelDnsblResult, IntelDnsblProvider,
+                  IntelSourceIndicator, IntelSourceGeneration,
                   IntelSourceRun, IntelListSource):
         db.execute(delete(model).where(model.source_id == src.id))
     db.execute(delete(IntelSource).where(IntelSource.id == src.id))

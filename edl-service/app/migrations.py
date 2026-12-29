@@ -49,6 +49,7 @@ ADDITIVE_COLUMNS = [
     ("intel_source_runs", "dnsbl_withdrawn_hash", String(64)),
     ("intel_source_runs", "dnsbl_withdrawn_values", Text()),
     ("intel_source_runs", "dnsbl_accepted_run", Integer()),
+    ("intel_source_runs", "taxii_stats", Text()),                       # v2.6.0 (TAXII)
 ]
 
 # (table, column, value) for rows that existed before the column; each statement only touches NULLs

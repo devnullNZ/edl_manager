@@ -1,7 +1,8 @@
 """Database models. All tables are new and prefixed ``intel_``; no existing table is changed."""
 from datetime import datetime, timezone
 
-from sqlalchemy import (Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint)
+from sqlalchemy import (Boolean, DateTime, Float, ForeignKey, Index, Integer, LargeBinary, String, Text,
+                        UniqueConstraint)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..db import Base, utcnow
@@ -105,6 +106,10 @@ class IntelSourceRun(Base):
     dnsbl_withdrawn_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)   # immutable, rejected runs
     dnsbl_withdrawn_values: Mapped[str | None] = mapped_column(Text, nullable=True)        # JSON, rejected runs
     dnsbl_accepted_run: Mapped[int | None] = mapped_column(Integer, nullable=True)         # the acceptance used
+
+
+    # TAXII syncs and expiry rebuilds only: JSON counts
+    taxii_stats: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class IntelIndicator(Base):
@@ -249,3 +254,91 @@ class IntelDnsblResult(Base):
     last_error: Mapped[str | None] = mapped_column(String(255), nullable=True)
     config_version: Mapped[int] = mapped_column(Integer, default=1)
     absent_since: Mapped[datetime | None] = _ts(nullable=True)            # no longer a candidate
+
+
+class IntelTaxiiSource(Base):
+    """TAXII settings and synchronisation position of a source with source_type "taxii". The server URL is
+    in IntelSource.feed_url and the credentials in the usual encrypted columns."""
+
+    __tablename__ = "intel_taxii_sources"
+
+    source_id: Mapped[int] = mapped_column(Integer, ForeignKey("intel_sources.id", ondelete="CASCADE"),
+                                           primary_key=True)
+    api_root: Mapped[str] = mapped_column(String(2000), default="")
+    collection_id: Mapped[str] = mapped_column(String(128), default="")
+    pattern_handling: Mapped[str] = mapped_column(String(8), default="single")   # single | or_list
+    page_size: Mapped[int] = mapped_column(Integer, default=1000)
+    max_objects: Mapped[int] = mapped_column(Integer, default=200_000)
+    full_resync_hours: Mapped[int] = mapped_column(Integer, default=24)          # 0: only on request
+    max_addresses_per_object: Mapped[int] = mapped_column(Integer, default=100)
+    max_addresses: Mapped[int] = mapped_column(Integer, default=500_000)         # per retrieval and published
+    max_total_bytes: Mapped[int] = mapped_column(Integer, default=256 * 1024 * 1024)   # one whole retrieval
+    max_withdrawal_percent: Mapped[float | None] = mapped_column(Float, nullable=True)   # NULL: no limit
+    revision: Mapped[int] = mapped_column(Integer, default=1)     # any setting but name/description: voids approval
+    # position, advanced only in the transaction that applies what was retrieved
+    added_after: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    full_requested: Mapped[bool] = mapped_column(Boolean, default=True)
+    last_sync_at: Mapped[datetime | None] = _ts(nullable=True)
+    last_full_at: Mapped[datetime | None] = _ts(nullable=True)
+    next_transition_at: Mapped[datetime | None] = _ts(nullable=True, index=True)  # next valid_from/valid_until
+
+
+class IntelTaxiiObject(Base):
+    """The newest version received of each STIX indicator object. Rows outlive revocation and expiry, so an
+    old page replayed later cannot bring an indicator back."""
+
+    __tablename__ = "intel_taxii_objects"
+    __table_args__ = (UniqueConstraint("source_id", "stix_id", name="uq_intel_taxii_object"),
+                      Index("ix_intel_taxii_object_until", "source_id", "valid_until"))
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_id: Mapped[int] = mapped_column(Integer, ForeignKey("intel_sources.id", ondelete="CASCADE"))
+    stix_id: Mapped[str] = mapped_column(String(100))
+    status: Mapped[str] = mapped_column(String(16))             # ok | unsupported | invalid
+    reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    created: Mapped[datetime | None] = _ts(nullable=True)
+    modified: Mapped[datetime | None] = _ts(nullable=True)
+    valid_from: Mapped[datetime | None] = _ts(nullable=True)
+    valid_until: Mapped[datetime | None] = _ts(nullable=True)
+    confidence: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    name: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    labels: Mapped[str] = mapped_column(Text, default="[]")
+    external_references: Mapped[str] = mapped_column(Text, default="[]")
+    absent_since: Mapped[datetime | None] = _ts(nullable=True)  # not returned by the last full retrieval
+    rules: Mapped[str] = mapped_column(String(48), default="")  # settings it was classified under
+
+
+class IntelTaxiiValue(Base):
+    """The addresses an object's pattern names."""
+
+    __tablename__ = "intel_taxii_values"
+    __table_args__ = (UniqueConstraint("source_id", "stix_id", "value", name="uq_intel_taxii_value"),
+                      Index("ix_intel_taxii_value", "value"))
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_id: Mapped[int] = mapped_column(Integer, ForeignKey("intel_sources.id", ondelete="CASCADE"))
+    stix_id: Mapped[str] = mapped_column(String(100))
+    value: Mapped[str] = mapped_column(String(64))
+    family: Mapped[int] = mapped_column(Integer)
+    indicator_type: Mapped[str] = mapped_column(String(8))
+    sort_key: Mapped[str] = mapped_column(String(40))
+
+
+class IntelTaxiiPending(Base):
+    """The latest held retrieval of a source, exactly as received, so that an operator can apply what was
+    reviewed without fetching again. One row per source."""
+
+    __tablename__ = "intel_taxii_pending"
+
+    source_id: Mapped[int] = mapped_column(Integer, ForeignKey("intel_sources.id", ondelete="CASCADE"),
+                                           primary_key=True)
+    run_id: Mapped[int] = mapped_column(Integer)
+    baseline_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    config_revision: Mapped[int] = mapped_column(Integer)
+    withdrawn_hash: Mapped[str] = mapped_column(String(64))
+    withdrawn: Mapped[str] = mapped_column(Text)                 # JSON [[address, reason]]
+    summary: Mapped[str] = mapped_column(Text)                   # JSON: counts and why it was held
+    payload: Mapped[bytes] = mapped_column(LargeBinary)          # compressed JSON of the retrieval
+    approved: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = _ts(default=utcnow)

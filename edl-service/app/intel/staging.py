@@ -65,18 +65,32 @@ def stage(db: Session, *, source_id: int, generation_id: int, candidate: Candida
     """Insert indicators and memberships in bounded batches, one short transaction each. Nothing reads a
     generation until it is activated. Values are processed in sorted order so that concurrent refreshes
     lock shared indicator rows in the same order."""
-    values = sorted(candidate.indicators)
-    write = _batch_postgresql if db.get_bind().dialect.name == "postgresql" else _batch_sqlite
-    stale = now - timedelta(hours=1)     # avoid rewriting every shared row on every refresh
-    for start in range(0, len(values), BATCH):
-        chunk = [candidate.indicators[v] for v in values[start:start + BATCH]]
+    for chunk in _chunks(candidate):
         if db.scalar(select(IntelSourceGeneration.status)
                      .where(IntelSourceGeneration.id == generation_id)) != "staging":
             raise Superseded()
-        written = write(db, chunk, source_id, generation_id, first_seen, now, stale)
-        if written != len(chunk):
-            raise RuntimeError("staging wrote fewer memberships than expected")
+        _write(db, chunk, source_id, generation_id, first_seen, now)
         db.commit()
+
+
+def write_members(db: Session, *, source_id: int, generation_id: int, candidate: Candidate,
+                  first_seen: dict[str, datetime], now: datetime) -> None:
+    """As ``stage``, but inside the caller's transaction: nothing is committed here."""
+    for chunk in _chunks(candidate):
+        _write(db, chunk, source_id, generation_id, first_seen, now)
+
+
+def _chunks(candidate: Candidate):
+    values = sorted(candidate.indicators)
+    for start in range(0, len(values), BATCH):
+        yield [candidate.indicators[v] for v in values[start:start + BATCH]]
+
+
+def _write(db, chunk, source_id, generation_id, first_seen, now) -> None:
+    write = _batch_postgresql if db.get_bind().dialect.name == "postgresql" else _batch_sqlite
+    stale = now - timedelta(hours=1)     # avoid rewriting every shared row on every refresh
+    if write(db, chunk, source_id, generation_id, first_seen, now, stale) != len(chunk):
+        raise RuntimeError("staging wrote fewer memberships than expected")
 
 
 # PostgreSQL: one set-based statement per batch (row-by-row executemany is an order of magnitude slower).

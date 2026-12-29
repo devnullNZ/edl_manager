@@ -251,7 +251,7 @@ def test_the_memory_measurement_sees_the_child_and_not_its_parent():
 
 # ====================================================================================================== 0. the pair
 def test_packaged_server_is_the_expected_release_and_has_every_endpoint_the_importer_uses(srv):
-    assert srv.health["version"] == "2.5.0", srv.health
+    assert srv.health["version"] == "2.6.0", srv.health
     spec = json.load(urllib.request.urlopen(srv.url + "/openapi.json", timeout=30))
     for path in ("/v1/lists/{name}/sync", "/v1/lists/{name}/sync/sessions",
                  "/v1/lists/{name}/sync/sessions/{session_id}",

@@ -1,3 +1,150 @@
+# Release verification - EDL Publisher 2.6.0 + YAML importer 2.1.1
+
+Final run, 29 December 2026, on the 2.6.0 working tree on top of `e4f234e` (release 2.5.0), before it was committed.
+No file that goes into either artifact changed after the final artifacts were built.
+
+## Artifacts
+
+| File | SHA-256 |
+|---|---|
+| `edl-service.tar.gz` (server 2.6.0, 343,468 bytes) | `32a7b6c7fdee2649a5fa53654919efe3857623b76f9c667dbf2d4e08a24a013c` |
+| `edl_yaml_importer.zip` (importer 2.1.1, 57,613 bytes) | `f89a7f74e1ecb0eb2d68ced7603e4e12a6f668a6a150edca3a052399f016d458` |
+
+Built from the files git tracks or would add, so `.env` and caches are not included, and neither is the old duplicate
+tree `edl-service/edl-service/`. The build is deterministic (fixed times and owners): a rebuild after the run gave the
+same hashes. There is no packaging script in the repository.
+
+## Results
+
+Every suite ran from fresh extractions of the two artifacts, in a new virtualenv (Python 3.12.3, pytest 9.2.0,
+FastAPI 0.170.1, SQLAlchemy 2.1.10, psycopg 3.3.11, uvicorn 0.58.0), against a throw-away `postgres:16` container.
+Panorama was a mock. No module was imported from the development tree.
+
+| Check | Result | Time |
+|---|---|---|
+| Service suite, PostgreSQL 16 | 1288 passed, 6 skipped, 0 failed | 289 s |
+| Importer suite, against the extracted server | 109 passed, 13 skipped, 0 failed | 42 s |
+| Importer packaged pair, against `edl-service.tar.gz` | 12 passed, 1 skipped | 122 s |
+| Phase 1 scale tests | 2 passed | 489 s |
+| DNSBL scale tests (10,000 and 100,000) | 2 passed | 267 s |
+| TAXII scale test (100,000 objects) | 1 passed | 135 s |
+| Docker build, upgrade from 2.5.0 and smoke test | passed, no tracebacks | |
+| Admin pages in headless Chrome | 36 checks passed | |
+| Rollback to 2.5.0 after deleting TAXII sources | HTTP feed unchanged, former TAXII lists empty | |
+
+**Documentation-only rebuild.** After the first final run (server artifact `1b75598c...`), three corrections were
+made to the service README, which changed no other file in either artifact. The service, importer and packaged-pair
+suites, the Docker test, the admin pages and the rollback were run on the final artifacts. The three scale tests were
+not repeated: their results are from the earlier artifact, with identical code.
+
+**Skipped.** In the service suite: the five scale tests (run separately, above) and the 2.2.0 upgrade test. In the
+importer suite: the packaged pair (run separately). In the pair: the 2.2.0 server check. **The two 2.2.0 checks have
+not been run for 2.6.0**: the delivered v2.2.0 archive was not available (`EDL_LEGACY_ARCHIVE`).
+
+**Failed runs, explained.** One service-suite run failed `test_log_level_and_timezone_applied` because the
+verification command added `-o log_file_level=INFO`, which overrides the log level the test asserts; no file in the
+repository or the artifacts sets that option. Another failed `test_readme_is_honest_about_what_was_not_verified` when a
+README correction dropped a phrase the test requires; the README was corrected, not the test.
+
+## Concurrency (PostgreSQL, `tests/test_taxii_postgres.py`)
+
+Each order is forced by pausing one transaction while it holds its locks and waiting until the other is blocked.
+
+| Race | Outcome |
+|---|---|
+| Sync, then approval | approval refused while the sync runs, and as stale afterwards |
+| Approval, then sync | the worker's claim waits; the reviewed copy is applied without a request, then the sync follows |
+| Expiry, then approval | approval waits, then is refused as stale |
+| Approval, then expiry | the acceptance is withdrawn and audited; nothing from the copy is applied |
+| Expiry between the start and commit of an accepted run | run rejected, nothing applied, retrieval queued |
+| Full resync, then approval | refused as stale |
+| Approval, then full resync | the acceptance is withdrawn; a fresh retrieval is held for a new review |
+| Four simultaneous approvals | exactly one succeeds, one audit entry |
+
+The active generation and published feed were checked after the ordered races with sync, expiry and resync; the
+retrieval position after those with sync and expiry.
+The file passed six times in a row in the working tree.
+
+**Defect found and fixed.** Enabling, disabling or editing a source-level setting while a sync or expiry was applying,
+and deleting a source during expiry, **deadlocked** on PostgreSQL: the two sides locked the source row and the TAXII
+settings row in opposite orders. PostgreSQL aborted one of them, so nothing stale or partial was applied, but the
+operator got an error or the run failed. TAXII update and delete now lock the source row first.
+
+## Scale timings
+
+TAXII, 100,000 objects, one list, default 20% withdrawal limit (peak process memory 398 MB; 340 MB before the held
+retrieval):
+
+| Step | Time |
+|---|---|
+| Initial full synchronisation and publication | 41.9 s |
+| Full resynchronisation, nothing changed | 26.4 s |
+| Incremental retrieval with 1,000 revocations | 12.5 s |
+| Expiry of 1,000 and publication | 9.6 s |
+| Retrieval with 40,000 revocations, held | 24.0 s |
+| The accepted retrieval applied (no requests) | 18.1 s |
+
+| Phase 1 | Time |
+|---|---|
+| 100,000-address initial refresh and 3 lists | 291.0 s |
+| Identical refresh | 6.5 s |
+| Replacement, 50,000 in and 50,000 out | 8.9 s |
+| 50 sources x 40,000, first load and publication | 163.2 s |
+| One 40,000 refresh with 1,000,000 stored | 2.9 s |
+| 40,000 replaced entirely | 11.4 s |
+
+| DNSBL, 100,000 candidates, 2 providers | Time |
+|---|---|
+| First scan | 98.5 s |
+| Fully cached rescan | 6.1 s |
+| Full requery, 1 provider | 47.4 s |
+| Every listing withdrawn, held | 49.2 s |
+| Accepted and applied from the cache | 3.3 s |
+
+Peak memory: DNSBL 258 MB, Phase 1 346 MB, importer 77 MB for 100,000 entries. The Phase 1 log ends with a
+`psycopg AdminShutdown` traceback after both tests passed: the fixture drops its database while a pooled connection is
+still open.
+
+## Docker
+
+Image built from the extracted artifact, run with its `docker-compose.yml` (port and a stand-in TAXII and text-feed
+server added by an override). Started as 2.5.0 from `e4f234e`, then upgraded to 2.6.0 on the same volume: the HTTP
+feed list was unchanged and still refreshed. Then: synchronisation with a bearer token, publication, expiry without
+new content, a full retrieval held, an incremental sync, stale approval refused with `409`, a fresh review that
+survived an application restart, approval applied with the TAXII server stopped, a second approval refused, and both
+TAXII admin pages.
+
+No generated password, key or token appeared in any container log or in the API and admin responses checked. The
+known test credentials did not appear in the test or server logs.
+
+## Admin pages
+
+Scripted in headless Chrome against the Docker stack and a stand-in server, with screenshots reviewed: create,
+configure, edit settings, credentials and custom headers; test connection, discover, test retrieval; review a held
+retrieval and its addresses; accept it; stale review after a later synchronisation and after a settings change (banner
+shown, no accept button); refused approval from an old tab (stale, repeated, disabled source); failed retrieval;
+history, audit and delete. No page errors. The only console error was the expected `422` for a deliberately invalid
+setting. A failed probe or refused approval returns to the source list, not the source page.
+
+## Changes to existing tests
+
+Version assertions, the count of `intel_*` tables, and three calls to `IntelEngine.claim_due`, whose argument changed
+from `dnsbl=True` to the source type. TAXII tests written for this release were changed where reviewed behaviour
+changed: fallback paging by date expects a failure, expiry after a hold makes the review stale, and tests of
+synchronisation mechanics switch the withdrawal limit off.
+
+## Remaining risks and limits
+
+* Not verified: any real TAXII server or STIX producer, a real Panorama or firewall, browsers other than headless
+  Chrome, and the 2.2.0 upgrade path. TAXII client certificates are not supported.
+* **Found in 2.5.0, not changed here.** The first publication after a large first load into PostgreSQL can take
+  minutes (291 s above; 9 s to 517 s seen before; unmodified 2.5.0 took 501 s in a like-for-like run).
+* Stale-review limitations are listed in the service README (*Withdrawal protection*).
+* Lock ordering was examined for TAXII only. DNSBL and HTTP feed operator writes were not examined.
+* `requirements.txt` gives version ranges, so a later image build can resolve different dependency versions.
+
+---
+
 # Release verification - EDL Publisher 2.5.0 + YAML importer 2.1.1
 
 Run on the 2.5.0 working tree on top of `7d0690c` (release 2.4.0), before it was committed. No application or test

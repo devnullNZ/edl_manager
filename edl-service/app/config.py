@@ -80,6 +80,11 @@ class Settings(BaseSettings):
     intel_dnsbl_max_scan_seconds: int = Field(86_400, ge=60, le=7 * 86_400)
     intel_dnsbl_cache_retention_days: int = Field(7, ge=0, le=365)  # for addresses that stopped being candidates
     intel_dnsbl_resolvers: str = ""                               # comma separated IPs; empty = system resolver
+    # TAXII synchronisation
+    intel_taxii_concurrency: int = Field(2, ge=1, le=16)          # collections synchronised at once
+    intel_taxii_max_retrieval_seconds: int = Field(3600, ge=60, le=86_400)
+    intel_taxii_overlap_seconds: int = Field(300, ge=0, le=86_400)  # re-read this much before the last position
+    intel_taxii_tombstone_days: int = Field(90, ge=1, le=3650)    # objects a full retrieval no longer returns
 
     # ------------------------------------------------------------------ general
     app_name: str = Field("EDL Publisher", min_length=1, max_length=80)

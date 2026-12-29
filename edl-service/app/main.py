@@ -32,6 +32,8 @@ from .intel import rekey
 from .intel.dnsbl.admin import router as intel_dnsbl_admin_router
 from .intel.dnsbl.api import router as intel_dnsbl_api_router
 from .intel.scheduler import intel_engine
+from .intel.taxii.admin import router as intel_taxii_admin_router
+from .intel.taxii.api import router as intel_taxii_api_router
 from .panorama import PanoramaError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -103,6 +105,8 @@ app.include_router(intel_api_router)
 app.include_router(intel_feed_router)
 app.include_router(intel_dnsbl_admin_router)
 app.include_router(intel_dnsbl_api_router)
+app.include_router(intel_taxii_admin_router)
+app.include_router(intel_taxii_api_router)
 
 
 def _check_list(name: str) -> str:

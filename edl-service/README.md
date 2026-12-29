@@ -1,4 +1,7 @@
-# EDL Publisher — release 2.5.0
+# EDL Publisher — release 2.6.0
+
+**Version 2.6.0** (extends 2.5.0; nothing was removed): STIX 2.1 IP indicators from TAXII 2.1 collections. See
+*STIX / TAXII sources* and *Release notes 2.6.0*.
 
 **Version 2.5.0** (extends 2.4.0; nothing was removed): DNSBL / RBL providers for IP threat intelligence, with
 health checks and withdrawal protection. New providers are disabled until you enable them. See *DNSBL / RBL
@@ -1070,6 +1073,178 @@ changes; open the port or use `health_check: resolver`, accepting the limitation
 new tables and columns are unused. 2.4.0 does not know what a provider is: any left behind appear as feed sources that
 fail to refresh, while the addresses they last published **stay in the lists**.
 
+## STIX / TAXII sources
+
+A TAXII source reads one **TAXII 2.1** collection of **STIX 2.1** objects and contributes the IP addresses of its
+currently valid `indicator` objects. It is an ordinary source: it has its own generations and provenance, and its
+addresses join the same IP lists as feed and DNSBL sources. STIX 1.x is not supported, and nothing is served over TAXII.
+
+### Setting one up
+
+1. **Admin → TAXII sources → Add**. Enter a name, the server's discovery URL and its authentication. Save it disabled.
+2. **Test connection**, then **Discover collections**. Copy the API Root URL and collection id into the source.
+3. **Test retrieval** shows how one small page would be read. Nothing is stored.
+4. Choose destination lists and enable the source.
+
+### What is published
+
+| Pattern | |
+|---|---|
+| `[ipv4-addr:value = '93.184.216.34']` (or a CIDR) | published |
+| `[ipv6-addr:value = '2606:4700::/32']` (or one address) | published |
+| Several of these joined by `OR` | only with **STIX patterns: also OR** |
+| `AND`, `FOLLOWEDBY`, `WITHIN`, `!=`, `ISSUBSET`, `NOT`, ... | unsupported |
+| Domain, URL, file, email and other objects | unsupported |
+
+A pattern is accepted whole or not at all. Addresses pass the same checks as feed lines: private, documentation and
+special-purpose ranges are refused, and so are prefixes broader than the source's minimum (/16, IPv6 /32 by default).
+Object types other than `indicator` are counted and ignored.
+
+An indicator is published only while all of these hold: it is not revoked, `valid_from` has passed, and
+`valid_until` is absent or in the future.
+
+| Field | Handling (times must be RFC 3339 in UTC, ending `Z`) |
+|---|---|
+| `id` missing or malformed | counted as invalid; cannot be tracked |
+| `modified` or `valid_from` missing or unreadable | invalid, not published |
+| `valid_until` absent | no expiry |
+| `valid_until` unreadable, or not after `valid_from` | invalid, not published |
+| `spec_version` other than `2.1`, `pattern_type` other than `stix` | unsupported |
+
+`confidence`, `labels`, `name`, `created` and external references are kept for diagnosis
+(`/v1/intel/indicators/<address>`, `/v1/intel/taxii/<id>/objects`). Confidence does not affect publication.
+
+**Versions.** The newest `modified` of each object wins, and an older version never replaces a newer one. A newer
+version that cannot be read withdraws the older one's addresses. The **same** version is judged again only when the
+source's *STIX patterns*, minimum prefix or *maximum addresses per object* has changed, so a server cannot withdraw an
+address by re-sending a version in an unreadable form. Revocation is final: no later or replayed version brings a revoked
+object back. Objects are kept after they expire or are revoked, so an old page replayed by a server changes nothing.
+Times are held between 1900 and 9000 (a `valid_until` of year 9999 means, in effect, no expiry); an object whose
+`modified` is outside that range is invalid.
+
+### Expiry
+
+`valid_until` and `valid_from` are applied by the worker from stored objects, without contacting the server, also for
+disabled sources and while the server is down. Times are compared in UTC with the server's clock: keep it synchronised.
+A change takes effect up to about a minute (plus `INTEL_POLL_SECONDS`) after the stated time. It appears in the
+history as a run of mode `expiry`. With `INTEL_ENABLED=false` nothing is retrieved, expired or published.
+
+### Synchronisation
+
+- Retrieval is **incremental** (`added_after`, from the server's `X-TAXII-Date-Added-Last` header, re-reading
+  `INTEL_TAXII_OVERLAP_SECONDS` before it). Without a plausible value of that header every retrieval is full. A value
+  before 1970 or more than a day ahead of this clock is ignored; one slightly ahead is held at the present.
+- A **full** retrieval happens first, then every *Full resynchronisation every* hours (24 by default), on request, and
+  after the server, API Root, collection, pattern handling, minimum prefix or per-object limit changes.
+- **TAXII has no deletions.** An object removed from a collection without being revoked stays published until the next
+  full retrieval.
+- Every page must be reached through the server's `next`. If it says there is more and gives no usable `next`, the
+  retrieval fails: asking again by date could silently skip objects that share a date.
+- Objects, generation and position are committed **together** after every page has arrived. A failed, interrupted,
+  oversized or held retrieval changes nothing. Nothing is ever cut short.
+- A periodic full retrieval that fails or is held does not stop the source: incremental retrieval carries on, and the
+  full one is tried again after an hour.
+
+### Limits
+
+| Per source | Default | |
+|---|---|---|
+| Maximum objects | 200,000 | objects in one retrieval |
+| Maximum addresses per object | 100 | an `OR` pattern naming more is unsupported; parsing stops at the limit |
+| Maximum addresses per retrieval | 500,000 | also the most the source may publish |
+| Maximum response size | 20 MiB | each page |
+| Maximum size of a whole retrieval | 256 MiB | all responses together, after decompression |
+| Maximum indicators | none | published addresses |
+
+`INTEL_TAXII_MAX_RETRIEVAL_SECONDS` limits the whole retrieval, all pages together: a request still waiting when it
+runs out is abandoned. Reaching a limit fails the retrieval; raise the limit to continue.
+
+### Withdrawal protection
+
+A retrieval that would withdraw more than **20%** of what a source publishes is held (*Withdrawal limit (%)*; empty
+switches it off). It counts published addresses that would go because of revocation, a new `valid_until` that is past or
+less than 24 hours away, a later `valid_from`, an unreadable or unsupported newer version, the address checks, or an
+object missing from a full retrieval. It does **not** count expiry that an accepted version had already announced: that
+happens on time, also while something is held.
+
+While held, the source's run is `rejected`, everything it published stays, and **nothing else from that retrieval is
+applied**, additions and revocations included. After an incremental retrieval is held, later ones start from the same
+position and are held too until the withdrawal is accepted (or stops being large).
+
+To review: **Admin → TAXII sources → the source**, or `GET /v1/intel/taxii/{id}/health` (`pending_withdrawal`) and
+`GET /{id}/runs/{run_id}/withdrawals`. **Accept** (`POST /{id}/runs/{run_id}/accept`) applies exactly the retrieval that
+was reviewed, from a stored copy, with no request to the server. The acceptance is bound to the source, that run, the
+published generation, the settings, the retrieval position, the stored objects and the set of addresses (SHA-256); the
+addresses, their number and the actor are written to the audit log, even with general audit logging off.
+
+**Stale reviews.** A held retrieval becomes stale, and can no longer be accepted or applied, after any of: a settings or
+credential change; a full resynchronisation request; a synchronisation that stores anything new, moves the retrieval
+position or changes what is published (one that finds nothing new does not count); a later retrieval with changes that
+a hard limit refused; validity times that change what is published, whether or not the worker has applied them yet; or a
+newer, different held retrieval. A repeat of the same retrieval keeps its run number while the review is still current.
+Stale reviews show as `stale_review` (with the reason) in the health and source API, as `stale` with the address list,
+and on the admin pages. Accepting one returns `409`; that refusal, and an acceptance that became stale before it was
+applied, are audited as `intel.taxii.accept_stale`. Retrieve again (**Full resync** for a full retrieval, **Sync now**
+otherwise) and review the new result. A source with frequent expiries or a busy collection may need reviewing promptly.
+A held **full** retrieval stays reported (`held_full_resync`) until a full one succeeds, or a newer held retrieval
+replaces it (only the latest is kept).
+
+**Limitations of a review.**
+
+- Acceptance does not contact the server, so a revocation that no synchronisation has retrieved yet is not seen. A
+  review that stays current has no maximum age; check its time before accepting.
+- If an accepted review becomes stale before the worker applies it, the next run retrieves again. That result is judged
+  like any other: within the limits it is applied without a review. The accept request has already answered `202`, so
+  look at the health or the audit log to see that the reviewed copy was not used.
+- Going stale is audited only when it refuses or withdraws an acceptance.
+
+**Other protections** are reviewed and accepted the same way. On full retrievals: a result that would empty the source
+through objects that disappeared (unless *Accept an empty collection*), *minimum indicators* and *change protection*.
+*Maximum indicators* and *maximum addresses* are hard limits and cannot be accepted. A DNSBL provider's own withdrawal
+protection can hold back its share of a large TAXII withdrawal.
+
+### Security
+
+Retrieval uses the feed fetcher: the same address checks on every request and redirect, TLS verification by default,
+size and time limits, and no proxy. Credentials are encrypted, never returned or logged, sent only to the origin of
+the configured request. If the API Root moves to another server (another scheme, host or port), every stored secret must be entered again or
+removed (`"auth_type": "none"`, `"headers": {}`). The same applies when the discovery URL moves, and new secrets are then
+refused while the API Root still points at another server. Discovery sends nothing to an API Root on a server
+you have not configured. URLs may not contain a query or user name; use the authentication settings.
+
+### API (`/v1/intel/taxii`, header `X-API-Key`)
+
+`GET` and `POST /`; `GET`, `PATCH`, `DELETE /{id}`; `POST /{id}/enable|disable|test|discover|test-retrieval|sync|resync`;
+`GET /{id}/runs|objects|health`; `GET /{id}/runs/{run_id}/withdrawals`; `POST /{id}/runs/{run_id}/accept`.
+
+### Settings (environment only)
+
+| Variable | Default | |
+|---|---|---|
+| `INTEL_TAXII_CONCURRENCY` | 2 | collections synchronised at once |
+| `INTEL_TAXII_MAX_RETRIEVAL_SECONDS` | 3600 | longest retrieval |
+| `INTEL_TAXII_OVERLAP_SECONDS` | 300 | re-read before the last position |
+| `INTEL_TAXII_TOMBSTONE_DAYS` | 90 | keep objects a full retrieval stopped returning (revoked ones are kept) |
+
+### Upgrading from 2.5.0
+
+Replace the application files and `docker compose up -d --build`. No new dependency or required variable. The log
+shows four `intel_taxii_*` tables created and the column `intel_source_runs.taxii_stats` added.
+
+**Rolling back to 2.5.0.** Delete every TAXII source first (its addresses leave the lists). Any left behind appear to
+2.5.0 as feed sources that fail to refresh, while their last published addresses **stay in the lists**, past
+`valid_until` included.
+
+## Release notes 2.6.0
+
+- **New:** TAXII 2.1 / STIX 2.1 sources: admin pages, `/v1/intel/taxii`, incremental and full synchronisation,
+  revocation and expiry, per-source withdrawal protection with audited approval (a review that has gone stale is refused), and retrieval limits.
+- **Changed:** `/v1/intel/indicators` adds STIX objects to provenance; run records gain `taxii_stats`.
+  `/v1/intel/sources` still handles feed sources only.
+- **Schema:** four new tables; one nullable column on `intel_source_runs`.
+- **Dependencies:** none new.
+- **Unchanged:** feed and DNSBL sources, URL lists and their APIs, Panorama classification and importer 2.1.1.
+
 ## Release notes 2.5.0
 
 - **New:** DNSBL / RBL providers: admin pages, `/v1/intel/dnsbl`, per-provider rate limits and caching, health checks
@@ -1227,7 +1402,8 @@ vary by PAN-OS version; the connection test uses `show system info`. Verify both
 - A sync request is synchronous: live classification per request is bounded by `sync_classification_budget`; large first imports and reclassifications finish through background processing (a 100,000-entry backlog needs roughly `entries / batch size x (batch time + delay)`, dominated by Panorama latency at 5 concurrent requests).
 - Staged chunks of an open session are kept for `sync_session_ttl_minutes`; very many abandoned sessions of huge size consume database space until they expire.
 - `last_seen_at` on an ownership row is not touched by identical syncs (to keep them write-free); use the source-level last sync.
-- Verified on SQLite and on PostgreSQL 16 in development; **not verified**: a Docker image build, Docker Compose runtime, or a real Panorama.
+- Verified on SQLite and PostgreSQL 16, with a Docker image build and Compose runtime (mock Panorama); **not verified**:
+  a real Panorama, firewall or TAXII server.
 - Environment variables above 5 for concurrency are clamped, not rejected, on first start.
 - Rate-limit and login-failure state is per process and lost on restart.
 

@@ -1,5 +1,6 @@
 """Management API (/v1/intel, X-API-Key) and the IP EDL feeds (/edl/ip/<list>)."""
 import ipaddress
+import json
 from datetime import timezone
 from email.utils import format_datetime
 from typing import Annotated, Any, Literal
@@ -16,9 +17,10 @@ from ..db import get_db
 from . import publication, sources
 from .aggregation import member_ids
 from .models import (IntelDnsblResult, IntelIndicator, IntelList, IntelListSource, IntelSource, IntelSourceGeneration,
-                     IntelSourceIndicator, IntelSourceRun, aware)
+                     IntelSourceIndicator, IntelSourceRun, IntelTaxiiObject, IntelTaxiiValue, aware)
 from .scheduler import intel_engine
 from .schemas import ListIn, ListPatch, SourceIn
+from .taxii import service as taxii_service
 
 router = APIRouter(prefix="/v1/intel", tags=["threat intelligence"], dependencies=[Depends(require_api_key)])
 feed_router = APIRouter(tags=["threat intelligence"])
@@ -53,17 +55,17 @@ def _get(db: Session, model, item_id: int, what: str):
 
 
 def _feed(db: Session, source_id: int) -> IntelSource:
-    """An HTTP feed source; DNSBL providers are managed under /v1/intel/dnsbl."""
+    """An HTTP feed source; other types are managed under /v1/intel/dnsbl and /v1/intel/taxii."""
     row = _get(db, IntelSource, source_id, "source")
-    if row.source_type == "dnsbl":
-        raise HTTPException(404, detail={"errors": ["this is a DNSBL provider: use /v1/intel/dnsbl"]})
+    if row.source_type != "http":
+        raise HTTPException(404, detail={"errors": [f"this is a {row.source_type} source: use /v1/intel/{row.source_type}"]})
     return row
 
 
 # ---------------------------------------------------------------- sources
 @router.get("/sources")
 def list_sources(db: Db):
-    rows = db.scalars(select(IntelSource).where(IntelSource.source_type != "dnsbl").order_by(IntelSource.name))
+    rows = db.scalars(select(IntelSource).where(IntelSource.source_type == "http").order_by(IntelSource.name))
     return {"sources": [sources.serialise_source(db, s) for s in rows]}
 
 
@@ -115,7 +117,7 @@ RUN_FIELDS = ("id", "source_id", "status", "http_status", "response_size", "indi
               "indicators_valid", "indicators_invalid", "indicators_too_broad", "indicators_duplicate", "indicators_added",
               "indicators_removed", "generation_id", "error_message", "duration_ms", "dnsbl_candidates",
               "dnsbl_queried", "dnsbl_positive", "dnsbl_negative", "dnsbl_unknown", "dnsbl_baseline",
-              "dnsbl_withdrawn", "dnsbl_withdrawn_absent", "dnsbl_accepted_run")
+              "dnsbl_withdrawn", "dnsbl_withdrawn_absent", "dnsbl_accepted_run", "taxii_stats")
 
 
 @router.get("/sources/{source_id}/runs")
@@ -125,7 +127,8 @@ def source_runs(source_id: int, db: Db, limit: Limit = 50, offset: Offset = 0):
     total = db.scalar(select(func.count()).select_from(q.subquery()))
     rows = db.scalars(q.order_by(IntelSourceRun.id.desc()).limit(limit).offset(offset))
     return {"total": total, "runs": [{**{k: getattr(r, k) for k in RUN_FIELDS}, "started_at": aware(r.started_at),
-                                      "completed_at": aware(r.completed_at)} for r in rows]}
+                                      "completed_at": aware(r.completed_at),
+                                      "taxii_stats": json.loads(r.taxii_stats) if r.taxii_stats else None} for r in rows]}
 
 
 @router.get("/sources/{source_id}/generations")
@@ -187,6 +190,21 @@ def _provenance(db: Session, ids: list[int]) -> dict[int, list[dict]]:
             if r := answers.get((report["source_id"], indicator_id)):
                 report["dnsbl"] = {"response_code": r.response_code, "txt": r.txt,
                                    "confirmed_at": aware(r.confirmed_at), "last_error": r.last_error}
+    stored = db.execute(select(IntelTaxiiValue.value, IntelTaxiiObject).join(
+        IntelTaxiiObject, (IntelTaxiiObject.source_id == IntelTaxiiValue.source_id)
+        & (IntelTaxiiObject.stix_id == IntelTaxiiValue.stix_id))
+        .join(IntelIndicator, IntelIndicator.canonical_value == IntelTaxiiValue.value)
+        .where(IntelIndicator.id.in_(ids)).order_by(IntelTaxiiObject.stix_id))
+    by_value: dict[tuple[str, int], list] = {}
+    for value, row in stored:
+        by_value.setdefault((value, row.source_id), []).append(taxii_service.describe(row))
+    if by_value:
+        names = dict(db.execute(select(IntelIndicator.id, IntelIndicator.canonical_value)
+                                .where(IntelIndicator.id.in_(ids))).all())
+        for indicator_id, reports in out.items():
+            for report in reports:
+                if found := by_value.get((names[indicator_id], report["source_id"])):
+                    report["stix_objects"] = found[:20]
     return out
 
 

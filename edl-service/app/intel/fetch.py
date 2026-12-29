@@ -49,6 +49,8 @@ class FetchSpec:
     max_redirects: int = 3
     etag: str | None = None
     last_modified: str | None = None
+    accept: str = "*/*"
+    chunk_size: int | None = 65536      # None: check the deadline after every network read
 
 
 @dataclass
@@ -58,6 +60,7 @@ class FetchResult:
     body: IO[bytes] | None = None          # None for 304
     etag: str | None = None
     last_modified: str | None = None
+    headers: dict[str, str] = field(default_factory=dict)    # response headers, lower-case names
 
     @property
     def not_modified(self) -> bool:
@@ -149,7 +152,7 @@ def fetch(spec: FetchSpec, stop: threading.Event | None = None) -> FetchResult:
             scheme, host, port = origin = check_url(url, spec.allow_http)
             addresses = _checked_addresses(host, port, spec.allow_private)
             parsed = httpx.URL(url)
-            headers = {"User-Agent": f"EDL-Publisher/{__version__}", "Accept": "*/*"}
+            headers = {"User-Agent": f"EDL-Publisher/{__version__}", "Accept": spec.accept}
             if origin == first_origin:      # never forward credentials to another origin
                 headers.update(spec.headers)
                 if spec.etag:
@@ -201,7 +204,7 @@ def _download(response: httpx.Response, spec: FetchSpec, deadline: float,
     body = tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024)
     size = 0
     try:
-        for chunk in response.iter_bytes(65536):
+        for chunk in response.iter_bytes(spec.chunk_size):
             size += len(chunk)          # counted after decompression
             if size > spec.max_bytes:
                 raise FetchError(f"response is larger than the {spec.max_bytes} byte limit", 200, size)
@@ -218,6 +221,6 @@ def _download(response: httpx.Response, spec: FetchSpec, deadline: float,
         raise
     body.seek(0)
     etag, modified = response.headers.get("etag"), response.headers.get("last-modified")
-    return FetchResult(status=200, size=size, body=body,
+    return FetchResult(status=200, size=size, body=body, headers=dict(response.headers),
                        etag=etag if etag and len(etag) <= 512 else None,
                        last_modified=modified if modified and len(modified) <= 128 else None)

@@ -46,13 +46,13 @@ def overview_page(request: Request, db: Db):
 
 def _feed(db: Session, source_id: int) -> IntelSource:
     row = _get(db, IntelSource, source_id)
-    if row.source_type == "dnsbl":
+    if row.source_type != "http":
         raise HTTPException(404, "this is a DNSBL provider")
     return row
 
 
 def _sources_page(request, db, status_code=200, **ctx):
-    q = select(IntelSource).where(IntelSource.source_type != "dnsbl").order_by(IntelSource.name)
+    q = select(IntelSource).where(IntelSource.source_type == "http").order_by(IntelSource.name)
     rows = [sources.serialise_source(db, s) for s in db.scalars(q)]
     return render(request, "intel/sources.html", status_code=status_code, active="intel-sources", sources=rows, **ctx)
 

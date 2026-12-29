@@ -80,14 +80,14 @@ def test_two_workers_never_scan_one_provider_twice_and_feeds_run_meanwhile(pg, f
             assert release.wait(30)
     bl.hook = block
     api(pg, "POST", f"/dnsbl/{pid}/refresh", expect=202)
-    (claimed,) = intel_engine.claim_due(10, dnsbl=True)
+    (claimed,) = intel_engine.claim_due(10, "dnsbl")
     result = {}
     worker = threading.Thread(target=lambda: result.update(s=scan.run_scan(dbmod.SessionLocal, *claimed)))
     worker.start()
     try:
         assert started.wait(30)
         api(pg, "POST", f"/dnsbl/{pid}/refresh", expect=202)
-        assert intel_engine.claim_due(10, dnsbl=True) == []          # a second worker gets nothing
+        assert intel_engine.claim_due(10, "dnsbl") == []          # a second worker gets nothing
         assert generations.recover_interrupted(dbmod.SessionLocal) == 0
         feeds.routes["/f"] = f"{B}\n93.184.216.3\n"                  # an HTTP refresh during the scan
         api(pg, "POST", f"/sources/{f}/fetch", expect=202)
@@ -178,7 +178,7 @@ def test_restart_between_rejection_approval_and_activation(pg, feeds, bl, monkey
 
     def die(*a, **k):
         raise Killed()
-    (claimed,) = intel_engine.claim_due(10, dnsbl=True)
+    (claimed,) = intel_engine.claim_due(10, "dnsbl")
     with monkeypatch.context() as dead:                  # the process dies while activating
         dead.setattr(generations, "_activate", die)
         dead.setattr(generations, "release", lambda *a: None)

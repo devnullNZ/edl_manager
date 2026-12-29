@@ -8,7 +8,7 @@ Each YAML list is one **source**. The importer sends that source's desired state
 add, keep and (only if you ask) remove. A source can only ever remove entries **it** owns: entries owned by other
 sources, and entries added by hand or through the old `/entries` endpoint, are never removed by it.
 
-> **Server compatibility.** Importer 2.1.1 is built for **EDL Publisher 2.3.1 or later** (current release: 2.5.0), which has the chunked-sync
+> **Server compatibility.** Importer 2.1.1 is built for **EDL Publisher 2.3.1 or later** (current release: 2.6.0), which has the chunked-sync
 > endpoints, the `reclassify` option and the server-enforced `max_removals`. Against 2.3.0 everything works except
 > that `--max-removals` is checked by the importer alone (it says so). Against the older v2.2.0 archive it still works for lists up to that
 > server's *Maximum sync size* with `--mode single`; chunked mode and `--reclassify` are refused with a clear

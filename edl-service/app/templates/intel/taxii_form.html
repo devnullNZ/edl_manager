@@ -1,0 +1,122 @@
+{% extends "base.html" %}
+{% block title %}{{ source.name if source else 'Add TAXII source' }}{% endblock %}
+{% macro text(key, label, help='', type='text') -%}
+<div class="row"><label for="{{ key }}">{{ label }}</label><div><input type="{{ type }}" id="{{ key }}" name="{{ key }}" value="{{ v[key] if v[key] is not none else '' }}"{% if type == 'number' %} step="any"{% endif %}></div>{% if help %}<p class="help">{{ help }}</p>{% endif %}</div>
+{%- endmacro %}
+{% macro check(key, label, help='') -%}
+<div class="row"><label for="{{ key }}">{{ label }}</label><div><input type="checkbox" id="{{ key }}" name="{{ key }}" {% if v[key] %}checked{% endif %}></div>{% if help %}<p class="help">{{ help }}</p>{% endif %}</div>
+{%- endmacro %}
+{% block content %}
+<h1>{{ 'Edit TAXII source' if source else 'Add TAXII source' }}</h1>
+{% if errors %}<div class="banner err"><strong>Not saved:</strong><ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>{% endif %}
+{% if source and source.health.pending_withdrawal %}{% set p = source.health.pending_withdrawal %}
+<div class="banner warn">
+  <strong>A retrieval is held for review</strong> (run {{ p.run_id }}, {{ p.at | localtime }}): {{ p.why }}.
+  <div>{{ p.withdrawn }} of {{ p.baseline }} published addresses would be withdrawn ({{ p.percent }}%).
+    Until it is accepted they stay published, and nothing else from that retrieval is applied.</div>
+  <p><a href="/admin/intel/taxii/{{ source.id }}/withdrawals/{{ p.run_id }}">Show the addresses</a></p>
+  {% if p.accepted %}<p>Accepted; waiting to be applied.</p>{% else %}
+  <form method="post" action="/admin/intel/taxii/{{ source.id }}/accept/{{ p.run_id }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Accept this withdrawal</button></form>{% endif %}
+</div>
+{% endif %}
+{% if source and source.health.stale_review %}{% set st = source.health.stale_review %}
+<div class="banner warn"><strong>Stale review</strong> (run {{ st.run_id }}, held {{ st.at | localtime }}): {{ st.reason }}.
+  It cannot be accepted and has not been applied. {% if st.full %}Use <strong>Full resync</strong>{% else %}Use <strong>Sync now</strong>{% endif %}
+  to retrieve again, then review the new result.
+  <a href="/admin/intel/taxii/{{ source.id }}/withdrawals/{{ st.run_id }}">Show the addresses</a></div>
+{% endif %}
+{% if source and source.health.held_full_resync and not source.health.pending_withdrawal and not source.health.stale_review %}
+<div class="banner warn">A full retrieval was held ({{ source.health.held_full_resync.at | localtime }}) and none has
+  succeeded since: {{ source.health.held_full_resync.why }}. Synchronisation has moved on, so that copy can no longer be
+  accepted: use <strong>Full resync</strong> to retrieve it again for review.</div>
+{% endif %}
+{% if withdrawn %}<div class="card"><h2>Addresses held by run {{ withdrawn.run_id }}</h2>
+  <p class="muted">{{ withdrawn.total }} in all{% if withdrawn.total > withdrawn.results | length %}, first {{ withdrawn.results | length }} shown (the API returns the rest){% endif %}.</p>
+  <table><thead><tr><th>Address</th><th>Reason</th></tr></thead><tbody>
+  {% for r in withdrawn.results %}<tr><td><code>{{ r.address }}</code></td><td>{{ r.reason.replace('_', ' ') }}</td></tr>{% endfor %}
+  </tbody></table></div>{% endif %}
+{% if source %}
+<div class="card">
+  <h2>Connection</h2>
+  <p class="muted">These use the saved settings. Save changes first.</p>
+  <div class="actions">{% for action, label in [('test', 'Test connection'), ('discover', 'Discover collections'), ('test-retrieval', 'Test retrieval')] %}
+    <form method="post" action="/admin/intel/taxii/{{ source.id }}/{{ action }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>{{ label }}</button></form>{% endfor %}</div>
+  {% if result %}
+    {% if result.action == 'discover' %}<p>{{ result.data.title }}</p>
+      {% for root in result.data.api_roots %}<p><code>{{ root.url }}</code>{% if root.error %} <span class="tag warn">{{ root.error }}</span>{% endif %}</p>
+      <table><tbody>{% for c in root.collections %}<tr><td><code>{{ c.id }}</code></td><td>{{ c.title }}</td><td>{{ 'readable' if c.can_read else 'not readable' }}</td></tr>{% endfor %}</tbody></table>{% endfor %}
+    {% else %}<pre>{{ result.data | tojson(indent=2) }}</pre>{% endif %}
+  {% endif %}
+</div>
+<div class="card">
+  <h2>Status</h2>
+  <dl class="kv">
+    <dt>Health</dt><dd>{{ source.health.status }}</dd>
+    <dt>Authentication</dt><dd>{{ source.authentication }}</dd>
+    <dt>Last successful retrieval</dt><dd>{{ source.health.last_successful_sync | localtime }}</dd>
+    <dt>Last full retrieval</dt><dd>{{ source.health.last_full_sync | localtime }}</dd>
+    <dt>Next retrieval</dt><dd>{{ 'incremental' if source.health.incremental else 'full' }}</dd>
+    <dt>Published indicators</dt><dd>{{ source.indicator_count if source.indicator_count is not none else '–' }}</dd>
+    <dt>Stored objects</dt><dd>{% for k, n in source.objects.items() %}{{ k.replace('_', ' ') }}: {{ n }}{% if not loop.last %} · {% endif %}{% endfor %}</dd>
+    {% if source.health.last_run %}<dt>Last run</dt><dd>{% for k, n in source.health.last_run.items() if k != 'at' %}{{ k.replace('_', ' ') }}: {{ n }}{% if not loop.last %} · {% endif %}{% endfor %}</dd>{% endif %}
+    {% if source.health.last_error %}<dt>Error</dt><dd>{{ source.health.last_error }}</dd>{% endif %}
+  </dl>
+</div>
+{% endif %}
+<form method="post" action="/admin/intel/taxii{{ '/%d' % source.id if source }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf }}">
+  <fieldset><legend>Source</legend>
+    {{ text('name', 'Name') }}
+    {{ text('description', 'Description') }}
+    {{ check('enabled', 'Enabled', 'Needs an API Root and collection.') }}
+    {{ text('feed_url', 'TAXII server URL', 'The discovery URL, e.g. https://taxii.example.com/taxii2/. Save, then use Discover collections.') }}
+    {{ text('api_root', 'API Root URL') }}
+    {{ text('collection_id', 'Collection ID') }}
+    {{ text('refresh_interval_seconds', 'Refresh interval (seconds)', '', 'number') }}
+    {{ text('full_resync_hours', 'Full resynchronisation every (hours)', 'Notices objects removed without revocation. 0 = only on request.', 'number') }}
+    <div class="row"><label for="pattern_handling">STIX patterns</label><div><select id="pattern_handling" name="pattern_handling">
+      <option value="single" {% if v.pattern_handling == 'single' %}selected{% endif %}>One IP equality only</option>
+      <option value="or_list" {% if v.pattern_handling == 'or_list' %}selected{% endif %}>Also IP equalities joined by OR</option></select></div>
+      <p class="help">Any other pattern is recorded as unsupported and never published.</p></div>
+  </fieldset>
+  <fieldset><legend>Destination lists</legend>
+    <div class="checks">{% for l in lists %}<label><input type="checkbox" name="list_ids" value="{{ l.id }}" {% if l.id in v.lists | map(attribute='id') | list %}checked{% endif %}>{{ l.name }} (IPv{{ l.address_family }})</label>
+    {% else %}<span class="muted">No lists yet: create them under Aggregated lists.</span>{% endfor %}</div>
+  </fieldset>
+  <fieldset><legend>Limits</legend>
+    {{ text('page_size', 'Objects per page', '', 'number') }}
+    {{ text('max_objects', 'Maximum objects per retrieval', 'A larger retrieval fails; it is never cut short.', 'number') }}
+    {{ text('max_response_bytes', 'Maximum response size per page (bytes)', '', 'number') }}
+    {{ text('max_total_bytes', 'Maximum size of a whole retrieval (bytes)', '', 'number') }}
+    {{ text('max_addresses_per_object', 'Maximum addresses per object', 'An object naming more is not published.', 'number') }}
+    {{ text('max_addresses', 'Maximum addresses per retrieval', 'Also the most this source may publish.', 'number') }}
+    {{ text('max_withdrawal_percent', 'Withdrawal limit (%)', 'A retrieval that would withdraw more is held until you accept it. Empty = no limit.', 'number') }}
+    {{ text('min_indicators', 'Minimum indicators', 'Full retrievals only. Empty = no limit.', 'number') }}
+    {{ text('max_indicators', 'Maximum indicators', 'Empty = no limit.', 'number') }}
+    {{ check('change_protection', 'Change protection', 'Full retrievals only. Revocation and expiry are always applied.') }}
+    {{ text('max_change_percent', 'Maximum change (%)', 'Additions plus unexplained removals.', 'number') }}
+    {{ check('allow_empty', 'Accept an empty collection', 'Off: a full retrieval never silently empties this source.') }}
+    {{ text('min_prefix_v4', 'Broadest IPv4 prefix', '0 = no limit.', 'number') }}
+    {{ text('min_prefix_v6', 'Broadest IPv6 prefix', '0 = no limit.', 'number') }}
+  </fieldset>
+  <fieldset><legend>Authentication and headers</legend>
+    <div class="row"><label for="auth_type">Authentication</label><div><select id="auth_type" name="auth_type">
+      {% for a in ['none', 'basic', 'bearer', 'header'] %}<option value="{{ a }}" {% if v.auth_type == a %}selected{% endif %}>{{ a }}</option>{% endfor %}</select></div></div>
+    {{ text('auth_username', 'Username (basic)') }}
+    {{ text('auth_header_name', 'Header name (header)') }}
+    <div class="row"><label for="auth_secret">Password / token</label><div><input type="password" id="auth_secret" name="auth_secret" autocomplete="new-password"
+      placeholder="{{ '•••••••• configured: type to replace' if source and source.auth_secret_configured else 'not set' }}"></div></div>
+    <div class="row"><label for="headers">Custom headers</label><div><textarea id="headers" name="headers" placeholder="Name: value"></textarea>
+      {% if source and source.header_names %}<div class="muted">Stored: {{ source.header_names | join(', ') }}. Leave empty to keep them.</div>
+      <label class="inline"><input type="checkbox" name="clear_headers">Remove stored headers</label>{% endif %}</div></div>
+  </fieldset>
+  <fieldset><legend>Transport</legend>
+    {{ check('verify_tls', 'Verify TLS certificate') }}
+    {{ check('allow_http', 'Allow plain HTTP') }}
+    {{ check('allow_private', 'Allow private destinations', 'Only for servers on your own network. Loopback, link-local and cloud metadata addresses are always refused.') }}
+    {{ text('connect_timeout', 'Connection timeout (seconds)', '', 'number') }}
+    {{ text('read_timeout', 'Read timeout (seconds)', '', 'number') }}
+  </fieldset>
+  <button class="primary">Save</button> <a class="btn" href="/admin/intel/taxii">Cancel</a>
+</form>
+{% endblock %}
